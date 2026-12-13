@@ -36,6 +36,242 @@
       throw Error(`${path}: expected vector3`);
     v.forEach((n, i) => finite(n, `${path}[${i}]`));
   }
+  // New lib IK is a model-level asset. Legacy components.ik remains independent.
+  const IK_MASK = ["px", "py", "pz", "rx", "ry", "rz"];
+  const IK_SOLVER = {
+    algorithm: "kasuga:dls", position_tolerance: 0.16, orientation_tolerance: 0.57,
+    max_rotation_step: 10, total_step_budget: 2048, iterations: 64, damping: 0.1,
+    max_translation_step: 1, characteristic_length: 16,
+    variable_scales: [1, 1, 1, 1, 1, 1], seed_strategy: "current",
+  };
+  const identityPose = () => ({ position: [0, 0, 0], orientation: [0, 0, 0, 1] });
+  function identifier(value, path) {
+    if (typeof value !== "string" || !value.trim()) throw Error(`${path}: nonempty identifier required`);
+  }
+  function objectFields(value, allowed, path) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw Error(`${path}: object required`);
+    for (const key of Object.keys(value))
+      if (!allowed.includes(key)) throw Error(`${path}.${key}: unsupported field`);
+  }
+  function unitVector(value, path, size = 3) {
+    if (!Array.isArray(value) || value.length !== size) throw Error(`${path}: vector${size} required`);
+    value.forEach((v, i) => finite(v, `${path}[${i}]`));
+    if (Math.abs(length(value) - 1) > 1e-5) throw Error(`${path}: normalized vector required`);
+  }
+  function validatePose(value, path) {
+    objectFields(value, ["position", "orientation"], path);
+    vector(value.position, `${path}.position`);
+    unitVector(value.orientation, `${path}.orientation`, 4);
+  }
+  function quaternionFromDegrees(degrees) {
+    vector(degrees, "rotation / degree");
+    const [x, y, z] = degrees.map(v => v * Math.PI / 360),
+      [sx, sy, sz] = [x, y, z].map(Math.sin), [cx, cy, cz] = [x, y, z].map(Math.cos);
+    return [sx * cy * cz + cx * sy * sz, cx * sy * cz - sx * cy * sz,
+      cx * cy * sz + sx * sy * cz, cx * cy * cz - sx * sy * sz];
+  }
+  function degreesFromQuaternion(q) {
+    unitVector(q, "orientation", 4);
+    const [x, y, z, w] = q, m13 = 2 * (x * z + y * w),
+      pitch = Math.asin(Math.max(-1, Math.min(1, m13)));
+    const roll = Math.abs(m13) < 0.9999999 ? Math.atan2(2 * (x * w - y * z), 1 - 2 * (x * x + y * y))
+      : Math.atan2(2 * (y * z + x * w), 1 - 2 * (x * x + z * z));
+    const yaw = Math.abs(m13) < 0.9999999 ? Math.atan2(2 * (z * w - x * y), 1 - 2 * (y * y + z * z)) : 0;
+    return [roll, pitch, yaw].map(v => v * 180 / Math.PI);
+  }
+  function collectIkChain(bones, baseId, tipId, path = "ik.chain") {
+    const byId = new Map(bones.map(b => [b.id, b])), tip = byId.get(tipId);
+    if (!tip) throw Error(`${path}.effector_role: missing UUID ${tipId}`);
+    const links = [], seen = new Set([tipId]);
+    for (let id = tip.parent; id != null;) {
+      const bone = byId.get(id);
+      if (!bone) throw Error(`${path}.links: missing UUID ${id}`);
+      if (seen.has(id)) throw Error(`${path}.links: parent cycle at ${id}`);
+      seen.add(id); links.push(bone);
+      if (id === baseId) return links.reverse();
+      id = bone.parent;
+    }
+    throw Error(`${path}.root: UUID ${baseId} must be an ancestor of tip ${tipId}`);
+  }
+  function createIkAsset(roles, id = "arm") {
+    if (!Array.isArray(roles) || roles.length !== 8) throw Error("ik.roles: six hinges, tip and goal required");
+    return {
+      format_version: 1, units: { length: "pixel", angle: "degree" }, roles: roles.slice(),
+      chains: [{ id, root: roles[0], effector_role: roles[6], target_id: `${id}_goal`,
+        links: roles.slice(0, 6).map(role => ({ role, type: "HINGE", reference: "BIND",
+          frame_orientation: [0, 0, 0, 1], axis: [0, 0, 1], reference_direction: [1, 0, 0], min: -180, max: 180 })),
+        effector_offset: identityPose(), failure_policy: "KEEP_LAST_VALID", pose_policy: "COMPOSE", solver: clone(IK_SOLVER) }],
+      targets: [{ id: `${id}_goal`, mode: "POSE", source_kind: "BONE", source_role: roles[7],
+        source_offset: identityPose(), mask: Object.fromEntries(IK_MASK.map(key => [key, true])),
+        weights: { position: 1, orientation: 1 } }], diamonds: [],
+    };
+  }
+  function roleBindings(bones, roles) {
+    if (!Array.isArray(roles)) throw Error("ik.asset.roles: array required");
+    const required = new Set(), entries = [], seen = new Set();
+    for (const role of roles) {
+      identifier(role, "ik.asset.roles");
+      if (required.has(role)) throw Error(`ik.asset.roles.${role}: duplicate role`);
+      required.add(role);
+    }
+    for (const bone of bones) {
+      if (bone.ik_role === undefined) continue;
+      identifier(bone.ik_role, `ik.role_bindings (bone ${bone.name || bone.id}).ik_role`);
+      if (seen.has(bone.ik_role)) throw Error(`ik.role_bindings.${bone.ik_role}: duplicate role on bone ${bone.name || bone.id}`);
+      if (!required.has(bone.ik_role)) throw Error(`ik.role_bindings.${bone.ik_role}: role absent from asset.roles`);
+      seen.add(bone.ik_role); entries.push([bone.ik_role, bone.id]);
+    }
+    for (const role of roles)
+      if (!seen.has(role)) throw Error(`ik.role_bindings.${role}: missing exported Group / UUID`);
+    return Object.fromEntries(entries);
+  }
+  function validateIk(ik, bones) {
+    objectFields(ik, ["asset", "role_bindings"], "ik");
+    const a = ik.asset, p = "ik.asset";
+    objectFields(a, ["format_version", "units", "roles", "chains", "targets", "diamonds"], p);
+    if (a.format_version !== 1) throw Error(`${p}.format_version: only 1 is supported`);
+    objectFields(a.units, ["length", "angle"], `${p}.units`);
+    if (a.units.length !== "pixel" || a.units.angle !== "degree") throw Error(`${p}.units: pixel / degree required`);
+    const generated = roleBindings(bones, a.roles), bindings = ik.role_bindings;
+    objectFields(bindings, a.roles, "ik.role_bindings");
+    if (Object.keys(bindings).length !== a.roles.length) throw Error("ik.role_bindings: keys must exactly equal asset.roles");
+    const byId = new Map(bones.map(b => [b.id, b])), names = new Set();
+    for (const bone of bones) {
+      identifier(bone.name, `ik.bones.${bone.id}.name`);
+      if (names.has(bone.name)) throw Error(`ik.bones.${bone.id}.name: duplicate name ${bone.name}`);
+      names.add(bone.name);
+      if (bone.components?.ik) throw Error(`ik.bones.${bone.id}.components.ik: cannot mix legacy and lib IK`);
+    }
+    for (const role of a.roles) {
+      identifier(bindings[role], `ik.role_bindings.${role}`);
+      if (!byId.has(bindings[role])) throw Error(`ik.role_bindings.${role}: missing UUID ${bindings[role]}`);
+      if (generated[role] !== bindings[role]) throw Error(`ik.role_bindings.${role}: UUID disagrees with Group ik_role`);
+    }
+    if (!Array.isArray(a.chains) || !a.chains.length) throw Error(`${p}.chains: nonempty array required`);
+    if (!Array.isArray(a.targets)) throw Error(`${p}.targets: array required`);
+    if (!Array.isArray(a.diamonds) || a.diamonds.length) throw Error(`${p}.diamonds: unsupported; must be empty`);
+    const roleBone = (role, path) => {
+      if (!a.roles.includes(role)) throw Error(`${path}: unknown role ${role}`);
+      return byId.get(bindings[role]);
+    };
+    const targets = new Map(), usedRoles = new Set(), driven = new Set(), chainIds = new Set();
+    for (const t of a.targets) {
+      const path = `${p}.targets.${t?.id || "?"}`;
+      objectFields(t, ["id", "mode", "source_kind", "source_role", "source_offset", "mask", "weights"], path);
+      identifier(t.id, `${path}.id`);
+      if (targets.has(t.id)) throw Error(`${path}.id: duplicate target`);
+      targets.set(t.id, t);
+      if (t.mode !== "POSE" || t.source_kind !== "BONE") throw Error(`${path}: only POSE / BONE supported`);
+      const goal = roleBone(t.source_role, `${path}.source_role`); usedRoles.add(t.source_role);
+      if (goal.parent != null) throw Error(`${path}.source_role: goal must be an independent root Group`);
+      if (bones.some(b => b.parent === goal.id)) throw Error(`${path}.source_role: goal Group must be empty`);
+      validatePose(t.source_offset, `${path}.source_offset`);
+      objectFields(t.mask, IK_MASK, `${path}.mask`);
+      for (const key of IK_MASK) if (typeof t.mask[key] !== "boolean") throw Error(`${path}.mask.${key}: boolean required`);
+      if (!IK_MASK.some(key => t.mask[key])) throw Error(`${path}.mask: at least one channel required`);
+      objectFields(t.weights, ["position", "orientation"], `${path}.weights`);
+      finite(t.weights.position, `${path}.weights.position`, 0);
+      finite(t.weights.orientation, `${path}.weights.orientation`, 0);
+      for (const [keys, key] of [[IK_MASK.slice(0, 3), "position"], [IK_MASK.slice(3), "orientation"]])
+        if (keys.some(k => t.mask[k]) && t.weights[key] <= 0) throw Error(`${path}.weights.${key}: active channels require positive weight`);
+    }
+    const usedTargets = new Set();
+    for (const c of a.chains) {
+      const path = `${p}.chains.${c?.id || "?"}`;
+      objectFields(c, ["id", "root", "effector_role", "target_id", "links", "effector_offset", "failure_policy", "pose_policy", "solver"], path);
+      identifier(c.id, `${path}.id`);
+      if (chainIds.has(c.id)) throw Error(`${path}.id: duplicate chain`);
+      chainIds.add(c.id);
+      if (c.failure_policy !== "KEEP_LAST_VALID") throw Error(`${path}.failure_policy: only KEEP_LAST_VALID supported`);
+      if (c.pose_policy !== "COMPOSE") throw Error(`${path}.pose_policy: only COMPOSE supported`);
+      if (!Array.isArray(c.links) || c.links.length !== 6) throw Error(`${path}.links: A stage requires six HINGE links and separate tip`);
+      const root = roleBone(c.root, `${path}.root`), tip = roleBone(c.effector_role, `${path}.effector_role`);
+      const collected = collectIkChain(bones, root.id, tip.id, path);
+      if (collected.length !== c.links.length) throw Error(`${path}.links: chain must be contiguous base to tip`);
+      usedRoles.add(c.effector_role);
+      for (const [i, joint] of c.links.entries()) {
+        const field = `${path}.links[${i}] (${joint?.role || "?"})`;
+        objectFields(joint, ["role", "type", "reference", "frame_orientation", "axis", "reference_direction", "min", "max"], field);
+        const bone = roleBone(joint.role, `${field}.role`);
+        if (bone.id !== collected[i].id) throw Error(`${field}.role: chain must follow contiguous base to tip order`);
+        if (driven.has(joint.role)) throw Error(`${field}.role: driven role shared across chains`);
+        driven.add(joint.role); usedRoles.add(joint.role);
+        if (joint.type !== "HINGE") throw Error(`${field}.type: only HINGE supported`);
+        if (joint.reference !== "BIND") throw Error(`${field}.reference: only BIND supported`);
+        unitVector(joint.frame_orientation, `${field}.frame_orientation`, 4);
+        unitVector(joint.axis, `${field}.axis`); unitVector(joint.reference_direction, `${field}.reference_direction`);
+        if (Math.abs(dot(joint.axis, joint.reference_direction)) > 1e-5) throw Error(`${field}.reference_direction: must be orthogonal to axis`);
+        finite(joint.min, `${field}.min`); finite(joint.max, `${field}.max`);
+        if (joint.min > joint.max) throw Error(`${field}.min/max: min must be <= max`);
+      }
+      if (!targets.has(c.target_id)) throw Error(`${path}.target_id: missing target ${c.target_id}`);
+      usedTargets.add(c.target_id);
+      const goalRole = targets.get(c.target_id).source_role;
+      if (c.links.some(l => l.role === goalRole) || c.effector_role === goalRole) throw Error(`${path}.target_id: goal cannot belong to driven chain`);
+      validatePose(c.effector_offset, `${path}.effector_offset`);
+      const s = c.solver, sp = `${path}.solver`;
+      objectFields(s, Object.keys(IK_SOLVER), sp);
+      if (s.algorithm !== "kasuga:dls") throw Error(`${sp}.algorithm: only kasuga:dls supported`);
+      for (const key of ["position_tolerance", "orientation_tolerance", "damping", "max_translation_step", "characteristic_length"]) {
+        finite(s[key], `${sp}.${key}`, Number.MIN_VALUE, 1e30);
+      }
+      finite(s.max_rotation_step, `${sp}.max_rotation_step`, 0, 1e30);
+      for (const key of ["iterations", "total_step_budget"]) {
+        finite(s[key], `${sp}.${key}`, 1, 2147483647);
+        if (!Number.isInteger(s[key])) throw Error(`${sp}.${key}: integer required`);
+      }
+      if (!Array.isArray(s.variable_scales) || s.variable_scales.length !== c.links.length) throw Error(`${sp}.variable_scales: one scale per HINGE required`);
+      s.variable_scales.forEach((v, i) => finite(v, `${sp}.variable_scales[${i}]`, Number.MIN_VALUE, 1e30));
+      if (!["current", "bind", "previous"].includes(s.seed_strategy)) throw Error(`${sp}.seed_strategy: current / bind / previous required`);
+    }
+    for (const t of a.targets) {
+      if (!usedTargets.has(t.id)) throw Error(`${p}.targets.${t.id}: unused target`);
+      if (driven.has(t.source_role)) throw Error(`${p}.targets.${t.id}.source_role: goal belongs to a driven chain`);
+    }
+    for (const role of a.roles) if (!usedRoles.has(role)) throw Error(`${p}.roles.${role}: unused role`);
+    return ik;
+  }
+  function ikBonesFromGroups(groups) {
+    return groups.filter(g => g.export !== false).map(g => ({
+      id: g.uuid, name: g.name, parent: g.parent?.uuid ?? null, pivot: g.origin?.slice() ?? [0, 0, 0],
+      ik_role: g.kasuga_bone?.ik_role, components: clone(g.kasuga_components || {}),
+    }));
+  }
+  function captureIk(asset, groups) {
+    const names = new Set();
+    for (const group of groups) {
+      identifier(group.name, `ik.bones.${group.uuid}.name`);
+      if (names.has(group.name)) throw Error(`ik.bones.${group.uuid}.name: duplicate name ${group.name}`);
+      names.add(group.name);
+    }
+    const bones = ikBonesFromGroups(groups), ik = { asset: clone(asset), role_bindings: roleBindings(bones, asset.roles) };
+    validateIk(ik, bones);
+    for (const target of asset.targets) {
+      const goal = groups.find(g => g.uuid === ik.role_bindings[target.source_role]);
+      if (goal.children?.length) throw Error(`ik.asset.targets.${target.id}.source_role: goal Group must be empty`);
+    }
+    return ik;
+  }
+  function hydrateIk(ik, groups) {
+    if (!Array.isArray(ik?.asset?.roles)) throw Error("ik.asset.roles: array required");
+    const bindings = ik?.role_bindings;
+    objectFields(bindings, ik?.asset?.roles || [], "ik.role_bindings");
+    const available = new Map(groups.filter(g => g.export !== false).map(g => [g.uuid, g]));
+    for (const role of ik.asset.roles)
+      if (!available.has(bindings[role])) throw Error(`ik.role_bindings.${role}: missing UUID ${bindings[role]}; explicit rebinding required`);
+    const roles = new Map(Object.entries(bindings).map(([role, id]) => [id, role]));
+    const bones = ikBonesFromGroups(groups).map(b => ({ ...b, ik_role: roles.get(b.id) }));
+    validateIk(ik, bones);
+    for (const target of ik.asset.targets)
+      if (available.get(bindings[target.source_role]).children?.length) throw Error(`ik.asset.targets.${target.id}.source_role: goal Group must be empty`);
+    // Commit only after the complete UUID table and current hierarchy have passed.
+    for (const group of groups) {
+      group.kasuga_bone = { ...group.kasuga_bone };
+      delete group.kasuga_bone.ik_role;
+      if (roles.has(group.uuid)) group.kasuga_bone.ik_role = roles.get(group.uuid);
+    }
+    return clone(ik);
+  }
   // Same artistic temperature fit as Kasuga's LightColor (Tanner Helland, 2012).
   function lightTint(light) {
     if (light.temperature === undefined) return light.color ?? "#ffffff";
@@ -55,6 +291,7 @@
       !Array.isArray(data.bindings)
     )
       throw Error("kasuga_lib: bones, bindings and emitters must be arrays");
+    if (data.ik !== undefined) validateIk(data.ik, data.bones);
     const bones = new Map(),
       names = new Set(),
       ids = new Set();
@@ -577,7 +814,14 @@
     const destination =
       kind === "bedrock" ? model["minecraft:geometry"][0] : model;
     destination.kasuga_lib = clone(data);
+    if (kind === "bbmodel" && data.ik) {
+      model.unhandled_root_fields = { ...model.unhandled_root_fields, kasuga_lib: clone(data) };
+    }
     return model;
+  }
+  function readExtension(model, kind) {
+    const destination = kind === "bedrock" ? model["minecraft:geometry"]?.[0] : model;
+    return destination?.kasuga_lib ?? model.unhandled_root_fields?.kasuga_lib;
   }
   // Unit profile along local +Y: a flat, rounded root at -1 and a pointed tail at +1.
   // Keep the endpoints unchanged so viewport picking and all drag transforms retain their frame.
@@ -597,6 +841,8 @@
     attachExtension,
     boneHandleProfile,
     lightTint,
+    createIkAsset, collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
+    quaternionFromDegrees, degreesFromQuaternion, readExtension,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (typeof Plugin === "undefined") return;
@@ -614,7 +860,8 @@
       ...(allowNone ? [["", "无"]] : []),
       ...groupList().map((g) => [g.uuid, g.name]),
     ]);
-  function capture() {
+  function capture(includeIk = true) {
+    if (includeIk && Project.kasuga_ik_hydration_error) throw Error(Project.kasuga_ik_hydration_error);
     const groups = groupList().filter((g) => g.export !== false),
       ids = new Set(groups.map((g) => g.uuid));
     const bones = groups.map((g) => ({
@@ -645,7 +892,7 @@
       position: sub(node.position, sourceGroup(node)?.origin ?? [0, 0, 0]),
       rotation: node.rotation.slice(),
     }));
-    return {
+    const data = {
       ...clone(Project.kasuga_metadata || {}),
       version: Project.kasuga_metadata?.version ?? 1,
       bones,
@@ -653,6 +900,13 @@
       lights,
       bindings: [],
     };
+    if (!includeIk) delete data.ik;
+    if (includeIk && Project.kasuga_metadata?.ik) {
+      data.ik = captureIk(Project.kasuga_metadata.ik.asset, groupList());
+      // Do not collapse a missing/non-exported parent into a root for new IK.
+      for (const b of data.bones) b.parent = groupList().find(g => g.uuid === b.id).parent?.uuid ?? null;
+    }
+    return data;
   }
   function active(data) {
     return (
@@ -699,19 +953,32 @@
   }
   function hydrate(data, kind) {
     stopPreview();
+    delete Project.kasuga_ik_hydration_error;
+    data = clone(data);
     Project.kasuga_metadata = clone(data);
     try {
+      if (data.ik && Array.isArray(data.bones)) {
+        const roles = new Map(Object.entries(data.ik.role_bindings || {}).map(([role, uuid]) => [uuid, role]));
+        data.bones.forEach(b => { delete b.ik_role; if (roles.has(b.id)) b.ik_role = roles.get(b.id); });
+      }
       validate(data);
+      if (data.ik) {
+        // Native bbmodel groups already exist at parsed; no UUID/name fallback.
+        for (const b of data.bones)
+          if (!groupList().some(g => g.uuid === b.id)) throw Error(`ik.bones.${b.id}: missing native Group UUID; explicit rebinding required`);
+        hydrateIk(data.ik, groupList());
+      }
     } catch (error) {
+      if (data.ik) Project.kasuga_ik_hydration_error = error.message;
       report(error);
       return;
     }
+    Project.kasuga_metadata = clone(data);
     const mapping = new Map(),
       available = groupList().slice();
     for (const b of data.bones) {
-      let g =
-        available.find((g) => g.uuid === b.id) ||
-        available.find((g) => g.name === b.name);
+      let g = available.find((g) => g.uuid === b.id) ||
+        (!data.ik && available.find((g) => g.name === b.name));
       if (!g)
         g = new Group(
           {
@@ -731,6 +998,11 @@
     for (const b of data.bones) {
       const g = mapping.get(b.id);
       g.kasuga_bone = clone(b);
+      if (data.ik) {
+        delete g.kasuga_bone.ik_role;
+        const role = Object.keys(data.ik.role_bindings).find(role => data.ik.role_bindings[role] === g.uuid);
+        if (role !== undefined) g.kasuga_bone.ik_role = role;
+      }
       g.kasuga_components = clone(b.components || {});
       const c = g.kasuga_components;
       if (c.ik) {
@@ -944,6 +1216,191 @@
     if (key === "joint_max") return c?.joint?.rotation_max ?? fallback;
     return c?.[key] ?? fallback;
   }
+  function commitLibIk(ik) {
+    const candidates = groupList().map(g => ({ ...g, kasuga_bone: clone(g.kasuga_bone || {}) }));
+    hydrateIk(ik, candidates);
+    const captured = captureIk(ik.asset, candidates), data = capture(false);
+    data.ik = captured;
+    data.bones = data.bones.map(b => {
+      const g = candidates.find(g => g.uuid === b.id);
+      return { ...b, parent: g.parent?.uuid ?? null, ik_role: g.kasuga_bone.ik_role };
+    });
+    validate(data);
+    stopPreview();
+    Undo.initEdit({ groups: groupList().slice(), kasuga_metadata: true });
+    for (const g of groupList()) g.kasuga_bone = clone(candidates.find(c => c.uuid === g.uuid).kasuga_bone);
+    Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: captured };
+    delete Project.kasuga_ik_hydration_error;
+    Undo.finishEdit("编辑 lib IK 资产");
+    Project.saved = false;
+    refreshConfig(true);
+  }
+  function createLibIk() {
+    if (Project.kasuga_metadata?.ik) throw Error("已有 lib IK 资产，请在链列表编辑");
+    const project = Project, selected = selectedBones()[0];
+    const dialog = new Dialog("kasuga_lib_ik_create", {
+      title: "新建 lib IK · 六个 HINGE + 独立 tip",
+      form: {
+        id: { label: "链 id", type: "text", value: "arm" },
+        base: { label: "第一个关节 Group（base）", type: "select", options: boneOptions(), value: groupList()[0]?.uuid },
+        tip: { label: "独立末端 Group（tip，第六关节的子组）", type: "select", options: boneOptions(), value: selected?.uuid },
+        goal: { label: "独立空目标 Group（留空创建）", type: "select", options: boneOptions(true), value: "" },
+      },
+      onConfirm: guarded(values => {
+        if (Project !== project) throw Error("项目已切换，请重新打开创建窗口");
+        const data = capture(false), links = collectIkChain(data.bones, values.base, values.tip, `ik.asset.chains.${values.id}`);
+        if (links.length !== 6) throw Error(`ik.asset.chains.${values.id}.links: 需要六个关节；当前 ${links.length} 个`);
+        identifier(values.id, "ik.asset.chains.id");
+        let goal = groupList().find(g => g.uuid === values.goal);
+        if (values.goal && !goal) throw Error("ik.target.source_role: missing goal UUID");
+        if (goal && (goal.parent instanceof Group || goal.children.length)) throw Error("ik.target.source_role: 目标必须是独立空 Group");
+        const tip = groupList().find(g => g.uuid === values.tip);
+        const participating = [...links.map(b => groupList().find(g => g.uuid === b.id)), tip];
+        if (goal && participating.includes(goal)) throw Error("ik.target.source_role: 目标不能是链内骨骼");
+        // Validate the prospective skeleton before opening an Undo edit or creating a goal.
+        const goalId = goal?.uuid || guid(), goalName = goal?.name || `${values.id}_goal`;
+        const roles = [...participating.map(g => g.kasuga_bone?.ik_role ?? g.name), goal?.kasuga_bone?.ik_role ?? goalName];
+        const asset = createIkAsset(roles, values.id), ids = [...participating.map(g => g.uuid), goalId];
+        const candidate = clone(data);
+        candidate.bones.forEach(b => { b.parent = groupList().find(g => g.uuid === b.id).parent?.uuid ?? null; });
+        if (!goal) candidate.bones.push({ id: goalId, name: goalName, parent: null, pivot: tip.origin.slice(), components: {} });
+        candidate.bones.forEach(b => { const i = ids.indexOf(b.id); if (i >= 0) b.ik_role = roles[i]; });
+        candidate.ik = { asset, role_bindings: Object.fromEntries(roles.map((r, i) => [r, ids[i]])) };
+        validate(candidate);
+        stopPreview();
+        const undoGroups = groupList().slice();
+        Undo.initEdit({ groups: undoGroups, outliner: true, kasuga_metadata: true });
+        if (!goal) { goal = new Group({ name: goalName, origin: tip.origin.slice() }, goalId).init(); undoGroups.push(goal); }
+        [...participating, goal].forEach((g, i) => { g.kasuga_bone = { ...g.kasuga_bone, ik_role: roles[i] }; });
+        Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(candidate.ik) };
+        delete Project.kasuga_ik_hydration_error;
+        Undo.finishEdit("创建 lib IK 六关节链与目标");
+        Project.saved = false; dialog.hide(); refreshConfig(true); Canvas.updateAll();
+      }),
+    });
+    dialog.show();
+  }
+  let ikInputSerial = 0;
+  function ikInput(parent, label, value, change, options) {
+    const row = element("div", { className: "kasuga-field" }), id = `kasuga-ik-field-${++ikInputSerial}`;
+    const input = options ? element("select", { id }) : element("input", {
+      id, type: typeof value === "boolean" ? "checkbox" : typeof value === "number" ? "number" : "text",
+      step: "any", spellcheck: false,
+    });
+    input.name = id;
+    if (options) Object.entries(options).forEach(([key, text]) => input.append(element("option", { value: key }, text)));
+    if (typeof value === "boolean") input.checked = value;
+    else { input.value = String(value); input.required = true; }
+    const heading = element("label", { htmlFor: id, className: "kasuga-label" }, label);
+    if (typeof value === "boolean") row.append(input, heading); else row.append(heading, input);
+    input.oninput = input.onchange = () => {
+      input.removeAttribute("aria-invalid");
+      change(typeof value === "boolean" ? input.checked : typeof value === "number" ? input.valueAsNumber : input.value);
+    };
+    parent.append(row); return input;
+  }
+  function ikVectorInput(parent, label, value, change) {
+    const row = element("fieldset", { className: "kasuga-ik-vector" });
+    row.append(element("legend", {}, label));
+    const draft = value.slice();
+    draft.forEach((v, i) => ikInput(row, ["X", "Y", "Z"][i], v, next => { draft[i] = next; change(draft.slice()); }));
+    parent.append(row);
+  }
+  function ikRotationInput(parent, label, value, change) {
+    ikVectorInput(parent, label, degreesFromQuaternion(value), degrees =>
+      change(degrees.every(Number.isFinite) ? quaternionFromDegrees(degrees) : [NaN, NaN, NaN, NaN]));
+  }
+  function renderLibIk(root) {
+    const section = element("section", { className: "kasuga-lib-ik" });
+    section.append(element("h3", {}, "lib IK · DLS 六关节"));
+    root.append(section);
+    if (!Project.kasuga_metadata?.ik) {
+      section.append(element("p", { className: "kasuga-hint" }, "标定静态 bind 姿态，选择六个连续关节及独立 tip；目标使用空 Group 的原生移动/旋转工具。"));
+      button("新建 lib IK 链…", createLibIk, section, "create-lib-ik");
+      return false;
+    }
+    const project = Project, draft = clone(Project.kasuga_metadata.ik), a = draft.asset;
+    const form = element("form"), status = element("p", { className: "kasuga-status", tabIndex: -1 });
+    form.setAttribute("aria-label", "lib IK 资产编辑"); status.setAttribute("role", "status");
+    const renamed = new Map(a.roles.map(r => [r, r]));
+    const roleRow = (parent, role, label) => {
+      const row = element("fieldset"); row.append(element("legend", {}, label));
+      ikInput(row, "role（与骨骼名称独立）", role, value => renamed.set(role, value));
+      ikInput(row, "绑定 Group（UUID；显式重绑）", draft.role_bindings[role] ?? "", value => { draft.role_bindings[role] = value; },
+        Object.fromEntries([["", "请选择 Group"], ...groupList().filter(g => g.export !== false).map(g => [g.uuid, g.name])]));
+      button("在大纲选择 / 原生移动旋转", () => {
+        const group = groupList().find(g => g.uuid === draft.role_bindings[role]);
+        if (!group) throw Error(`ik.role_bindings.${role}: missing UUID`);
+        Modes.options.edit.select(); group.select();
+      }, row);
+      parent.append(row); return row;
+    };
+    for (const c of a.chains) {
+      const chain = element("details", { open: true }); chain.append(element("summary", {}, `链 ${c.id} · base → tip`));
+      ikInput(chain, "链 id", c.id, value => { c.id = value; });
+      chain.append(element("p", { className: "kasuga-hint" }, "HINGE / BIND · KEEP_LAST_VALID / COMPOSE；链顺序按实际父子关系校验，静态编辑姿态为 q=0。"));
+      c.links.forEach((joint, i) => {
+        const row = roleRow(chain, joint.role, `${i + 1}. ${joint.role} · HINGE`);
+        const axes = { custom: "任意向量", X: "+X", nX: "−X", Y: "+Y", nY: "−Y", Z: "+Z", nZ: "−Z" },
+          vectors = { X: [1, 0, 0], nX: [-1, 0, 0], Y: [0, 1, 0], nY: [0, -1, 0], Z: [0, 0, 1], nZ: [0, 0, -1] };
+        const preset = Object.keys(vectors).find(k => JSON.stringify(vectors[k]) === JSON.stringify(joint.axis)) || "custom";
+        let axisField;
+        ikInput(row, "轴预设", preset, value => {
+          if (value === "custom") return;
+          const axis = vectors[value].slice(); joint.axis = axis;
+          axisField.querySelectorAll("input").forEach((input, n) => { input.value = axis[n]; input.dispatchEvent(new Event("input")); });
+        }, axes);
+        ikVectorInput(row, "axis（单位向量）", joint.axis, value => { joint.axis = value; });
+        axisField = row.lastElementChild;
+        ikVectorInput(row, "reference_direction（单位且与 axis 正交）", joint.reference_direction, value => { joint.reference_direction = value; });
+        ikRotationInput(row, "轴框架旋转 / °（XYZ）", joint.frame_orientation, value => { joint.frame_orientation = value; });
+        ikInput(row, "min / °", joint.min, value => { joint.min = value; });
+        ikInput(row, "max / °", joint.max, value => { joint.max = value; });
+      });
+      const tip = roleRow(chain, c.effector_role, "tip · 独立末端");
+      ikVectorInput(tip, "TCP offset 位置 / px", c.effector_offset.position, value => { c.effector_offset.position = value; });
+      ikRotationInput(tip, "TCP offset 旋转 / °（XYZ）", c.effector_offset.orientation, value => { c.effector_offset.orientation = value; });
+      const solver = element("details"); solver.append(element("summary", {}, "求解器 · kasuga:dls"));
+      const labels = { position_tolerance: "位置容差 / px", orientation_tolerance: "朝向容差 / °",
+        max_rotation_step: "最大旋转步长 / °", total_step_budget: "总计算预算", iterations: "迭代次数",
+        damping: "阻尼", max_translation_step: "最大平移步长 / px", characteristic_length: "特征长度 / px" };
+      ikInput(solver, "algorithm", c.solver.algorithm, value => { c.solver.algorithm = value; }, { "kasuga:dls": "kasuga:dls" });
+      Object.entries(labels).forEach(([key, label]) => ikInput(solver, label, c.solver[key], value => { c.solver[key] = value; }));
+      c.solver.variable_scales.forEach((v, i) => ikInput(solver, `关节 ${i + 1} variable_scale`, v, value => { c.solver.variable_scales[i] = value; }));
+      ikInput(solver, "seed_strategy", c.solver.seed_strategy, value => { c.solver.seed_strategy = value; },
+        { current: "current（推荐）", bind: "bind", previous: "previous" });
+      chain.append(solver); form.append(chain);
+    }
+    for (const t of a.targets) {
+      const row = roleRow(form, t.source_role, `目标 ${t.id} · POSE / BONE`);
+      ikInput(row, "目标 id", t.id, value => { a.chains.forEach(c => { if (c.target_id === t.id) c.target_id = value; }); t.id = value; });
+      IK_MASK.forEach(key => ikInput(row, `mask.${key}`, t.mask[key], value => { t.mask[key] = value; }));
+      ikInput(row, "position weight", t.weights.position, value => { t.weights.position = value; });
+      ikInput(row, "orientation weight", t.weights.orientation, value => { t.weights.orientation = value; });
+      ikVectorInput(row, "source offset 位置 / px", t.source_offset.position, value => { t.source_offset.position = value; });
+      ikRotationInput(row, "source offset 旋转 / °（XYZ）", t.source_offset.orientation, value => { t.source_offset.orientation = value; });
+    }
+    const submit = element("button", { type: "submit" }, "校验并应用 lib IK"); submit.dataset.action = "apply-lib-ik";
+    form.append(status, submit);
+    button("放弃修改", () => refreshConfig(true), form, "reset-lib-ik");
+    form.onsubmit = event => {
+      event.preventDefault();
+      try {
+        if (Project !== project) throw Error("项目已切换，请重新编辑");
+        const result = clone(draft), rename = role => renamed.get(role) ?? role;
+        result.asset.roles = a.roles.map(rename);
+        result.role_bindings = Object.fromEntries(Object.entries(draft.role_bindings).map(([role, uuid]) => [rename(role), uuid]));
+        result.asset.chains.forEach(c => { c.root = rename(c.root); c.effector_role = rename(c.effector_role); c.links.forEach(j => { j.role = rename(j.role); }); });
+        result.asset.targets.forEach(t => { t.source_role = rename(t.source_role); });
+        commitLibIk(result);
+      } catch (error) { status.textContent = error.message; status.focus(); }
+    };
+    section.append(form);
+    section.append(element("p", { className: "kasuga-hint" }, "保存并导出 bbmodel；本阶段不提供六维 DLS 视窗求解预览。"));
+    const sync = element("div", { className: "kasuga-row" });
+    button("自动同步设置", configureSync, sync); button("立即同步", () => syncToGame(Project), sync); section.append(sync);
+    return true;
+  }
   function refreshConfig(force = false) {
     if (!configPanel || !Project) return;
     const bones = selectedBones(),
@@ -964,6 +1421,7 @@
       `已选择 ${bones.length} 根骨骼：${bones.map((b) => b.name).join("、") || "点击水滴骨骼或大纲中的组"}`,
     );
     root.append(status);
+    if (configMode === "ik" && renderLibIk(root)) { rebuildEditor(); return; }
     const hint = element(
       "p",
       { className: "kasuga-hint" },
@@ -1965,6 +2423,11 @@
       #panel_kasuga_components .kasuga-quick button {flex:1;min-height:32px;color:var(--color-accent)}
       #panel_kasuga_components select {max-width:100%;margin-right:5px}
       #panel_kasuga_components .kasuga-apply {position:sticky;bottom:0;background:var(--color-back);padding:6px 0}
+      #panel_kasuga_components .kasuga-lib-ik fieldset {min-width:0;margin:8px 0;padding:8px;border:1px solid var(--color-border)}
+      #panel_kasuga_components .kasuga-lib-ik legend {font-size:12px;padding:0 4px}
+      #panel_kasuga_components .kasuga-lib-ik input:not([type=checkbox]), #panel_kasuga_components .kasuga-lib-ik select {width:100%;min-width:0}
+      #panel_kasuga_components .kasuga-lib-ik input[type=checkbox] + label {display:inline;margin-left:5px}
+      #panel_kasuga_components .kasuga-ik-vector {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
       .kasuga-particle-palette .sp-palette {width:188px;overflow:visible;display:grid;grid-template-columns:repeat(6,28px);gap:2px}
       .kasuga-particle-palette .sp-palette-row {display:flex;clear:both}
       .kasuga-particle-palette .sp-thumb-el {position:relative;flex:none;float:none}
@@ -2404,6 +2867,7 @@
     const data = validate(capture()),
       project = Project,
       groups = new Map(groupList().map((g) => [g.uuid, g]));
+    if (data.ik) throw Error("lib IK 六维 DLS 预览在后续阶段提供；请导出 bbmodel 到游戏验证");
     const hierarchy = [];
     // Java's editor keeps groups flat. Temporarily parent preview objects as a rig,
     // preserving their original scene parents and transforms for stop/export/Undo.
@@ -2759,6 +3223,7 @@
         new Property(Group, "object", "kasuga_components", {
           default: () => ({}),
         }),
+        // ik_role lives inside this registered object: native merge/copy/Undo preserves it.
         new Property(Group, "object", "kasuga_bone", { default: () => ({}) }),
         new Property(Locator, "object", "kasuga_emitter", {
           default: () => ({}),
@@ -2767,10 +3232,16 @@
       );
       installConfigUI();
       listen(Blockbench, "create_undo_save", ({save,aspects}) => {
-        if (aspects.kasuga_metadata) save.kasuga_metadata = clone(Project.kasuga_metadata || {});
+        if (aspects.kasuga_metadata) {
+          save.kasuga_metadata = clone(Project.kasuga_metadata || {});
+          save.kasuga_ik_hydration_error = Project.kasuga_ik_hydration_error;
+        }
       });
       listen(Blockbench, "load_undo_save", ({save}) => {
-        if (save.kasuga_metadata) Project.kasuga_metadata = clone(save.kasuga_metadata);
+        if (save.kasuga_metadata) {
+          Project.kasuga_metadata = clone(save.kasuga_metadata);
+          Project.kasuga_ik_hydration_error = save.kasuga_ik_hydration_error;
+        }
       });
       for (const [id, name, icon, fn] of [
         ["kasuga_ik", "Kasuga：编辑 IK", "account_tree", editIk],
@@ -2813,7 +3284,7 @@
             Codecs[id],
             "parsed",
             guarded((event) => {
-              const data = event.model.kasuga_lib;
+              const data = readExtension(event.model, kind);
               if (data) hydrate(data, kind);
             }),
           );
@@ -2850,6 +3321,7 @@
         startPreview,
         stopPreview,
         hydrate,
+        exportModel,
         addLight,
         editLight,
         enterConfigMode,

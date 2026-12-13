@@ -53,6 +53,14 @@ npm run record-demo
 
 ## JSON 兼容
 
+新 lib IK 的最小配置已加入现有 IK 侧栏：点击“新建 lib IK 链…”，选择六个连续关节的 base 与独立 tip，目标留空时创建独立空 Group；分别设置各行 role、HINGE 轴、正交 reference_direction、轴框架、角度限位、TCP offset、六维 mask、两项权重与完整 DLS 参数，点击“校验并应用 lib IK”后保存/导出 bbmodel。
+
+可打开 [六关节示例](examples/ik-six-hinge.bbmodel) 检查格式；示例包含旋转父级和非零 TCP，未验证其目标可达性。目标直接使用原生 Group 移动/旋转工具，静态编辑姿态定义 BIND 零位；不提供动画姿态重新标定零位或六维 DLS 视窗预览。
+
+Group 的已注册对象属性 kasuga_bone 保存 ik_role，资产保存在 Project.kasuga_metadata.ik.asset；导出生成 kasuga_lib.ik 的 asset 与 role_bindings（role → Group UUID），不写进旧 components.ik。打开时 UUID 必须精确匹配，失联须在侧栏显式重绑；role/骨骼名重复、链不连续、限位反转、轴未归一化或不正交均阻止导出。A 阶段仅允许六个 HINGE / BIND、kasuga:dls、KEEP_LAST_VALID / COMPOSE，暂拒同模型混用 legacy IK。
+
+bbmodel 同时保存 unhandled_root_fields.kasuga_lib 同源备份，打开时优先读取根字段、缺根时使用备份；卸载插件后的普通保存可保留这份备份，但不保证无插件编辑后的关联仍有效。游戏运行需要 KasugaLibNext 的新 IK reader/runtime 接线，本插件的纯逻辑测试不能代替游戏验收。
+
 插件采用增量格式，只在宿主编解码器生成的 JSON 中附加 `kasuga_lib`：bbmodel 与 Java 模型放在根对象，Bedrock 放在对应的 `minecraft:geometry[]` 对象。原来的 `elements`、`bones`、`textures`、`groups` 和其他字段不替换、不删除；不带扩展的模型继续走既有加载流程。Java 原生无骨架，额外骨骼和元素索引绑定全部放在扩展里。
 
 格式、单位和默认值见 [KasugaLibNext 组件参考](https://github.com/KasugaLibGroup/KasugaLibNext/blob/master/doc/reference/mc-model-components.md)，Java / Bedrock 示例与 JSON Schema 位于 [KasugaLibNext examples/model-components](https://github.com/KasugaLibGroup/KasugaLibNext/tree/master/examples/model-components)。保留原生结构使普通读取器仍可读取静态几何；IK/物理/发射行为需要理解扩展的读取器。对会拒绝未知键的严格格式校验器，须另外验证其兼容性，不能从 JSON 合法推断其运行时接受。
