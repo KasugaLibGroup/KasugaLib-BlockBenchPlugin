@@ -169,7 +169,7 @@ function host(groups, metadata = {}) {
   return { api: context.hostApi, project: context.Project, groups: Group.all, errors, edits, dialogs, document: context.document,BarItems,Toolbars,panel };
 }
 
-test("lib IK schema generates complete six-hinge degree/pixel DLS settings independently", () => {
+test("lib IK schema generates matching degree/pixel DLS settings for any chain length", () => {
   const f = fixture();
   assert.equal(core.validate(f.data), f.data);
   assert.equal(f.asset.chains[0].links.length, 6);
@@ -179,7 +179,11 @@ test("lib IK schema generates complete six-hinge degree/pixel DLS settings indep
   assert.deepEqual(f.asset.units, { length: "pixel", angle: "degree" });
   const other = core.createIkAsset(roles); other.chains[0].solver.variable_scales[0] = 4;
   assert.equal(core.createIkAsset(roles).chains[0].solver.variable_scales[0], 1);
-  assert.throws(() => core.createIkAsset(roles.slice(1)), /six hinges/);
+  const short = core.createIkAsset(roles.slice(0, 5));
+  assert.equal(short.chains[0].links.length, 3);
+  assert.deepEqual(short.chains[0].solver.variable_scales, [1, 1, 1]);
+  assert.throws(() => core.createIkAsset(roles.slice(0, 2)), /1 to 32 hinges/);
+  assert.throws(() => core.createIkAsset(Array.from({ length: core.IK_MAX_HINGES + 3 }, (_, i) => "r" + i)), /1 to 32 hinges/);
 });
 
 test("lib IK mapping follows UUID through rename and requires exact unique role keys", () => {
@@ -546,24 +550,95 @@ test("coordinate gesture commits multiple changes in exactly one Undo transactio
 
 test("IK panel menus list node entries and disable what the asset cannot do", () => {
   const ids = (items) => items.filter((item) => item !== "_").map((item) => item.id);
-  assert.deepEqual(ids(core.ikContextMenu("chain", { baseBound: true })), ["rename", "select_base", "add_target", "delete"]);
+  assert.deepEqual(ids(core.ikContextMenu("chain", { baseBound: true })),
+    ["rename", "select_base", "add_hinge", "add_target", "delete"]);
   const unboundBase = core.ikContextMenu("chain", { baseBound: false, baseRole: "j1" });
   assert.equal(unboundBase.find((item) => item.id === "select_base").disabled, true);
   assert.match(unboundBase.find((item) => item.id === "select_base").reason, /j1/);
   assert.equal(unboundBase.find((item) => item.id === "rename").keybind, "F2");
-  assert.deepEqual(ids(core.ikContextMenu("joint", { bound: true })), ["rename", "select_group", "copy_role"]);
+  assert.equal(core.ikContextMenu("chain", { baseBound: true, hinges: 32 }).find((item) => item.id === "add_hinge").disabled, true);
+  assert.equal(core.ikContextMenu("chain", { baseBound: true, hinges: 6 }).find((item) => item.id === "add_hinge").disabled, undefined);
+  assert.deepEqual(ids(core.ikContextMenu("joint", { bound: true })),
+    ["rename", "select_group", "copy_role", "add_hinge", "delete_hinge"]);
   assert.equal(core.ikContextMenu("joint", { bound: false, role: "j2" }).find((item) => item.id === "select_group").disabled, true);
+  const middle = core.ikContextMenu("joint", { bound: true, hinges: 7, tail: false }).find((item) => item.id === "delete_hinge");
+  assert.equal(middle.disabled, true);
+  assert.match(middle.reason, /链尾/);
+  const tail = core.ikContextMenu("joint", { bound: true, hinges: 7, tail: true }).find((item) => item.id === "delete_hinge");
+  assert.equal(tail.disabled, undefined);
+  assert.equal(core.ikContextMenu("joint", { bound: true, hinges: 1, tail: true }).find((item) => item.id === "delete_hinge").disabled, true);
   assert.deepEqual(ids(core.ikContextMenu("tip", { bound: true })), ["rename", "select_group"]);
   const referenced = core.ikContextMenu("target", { bound: true, referencedBy: "arm" }).find((item) => item.id === "delete");
   assert.equal(referenced.disabled, true);
   assert.match(referenced.reason, /arm/);
   assert.equal(core.ikContextMenu("target", { bound: true }).find((item) => item.id === "delete").disabled, undefined);
   assert.deepEqual(ids(core.ikContextMenu("solver")), []);
-  const withChain = core.ikAddMenuItems({ chainId: "arm" });
-  assert.deepEqual(ids(withChain), ["chain", "target"]);
+  const withChain = core.ikAddMenuItems({ chainId: "arm", hinges: 6 });
+  assert.deepEqual(ids(withChain), ["chain", "target", "hinge"]);
   assert.equal(withChain[1].disabled, undefined);
+  assert.equal(withChain[2].disabled, undefined);
   assert.equal(core.ikAddMenuItems({})[1].disabled, true);
   assert.match(core.ikAddMenuItems({})[1].reason, /IK 链/);
+  assert.equal(core.ikAddMenuItems({})[2].disabled, true);
+  assert.match(core.ikAddMenuItems({})[2].reason, /IK 链/);
+  assert.equal(core.ikAddMenuItems({ chainId: "arm", hinges: 32 })[2].disabled, true);
+  assert.match(core.ikAddMenuItems({ chainId: "arm", hinges: 32 })[2].reason, /32/);
+});
+
+test("chain length is authored data: 1 to 32 hinges validate, export and only change at the tail", () => {
+  const longFixture = (count) => {
+    const groups = [], hinges = [];
+    for (let i = 0; i < count; i++) {
+      const name = "h" + (i + 1), group = {
+        uuid: "60000000-0000-4000-8000-" + String(i + 1).padStart(12, "0"), name, origin: [0, i * 8, 0],
+        rotation: [0, 0, 0], export: true, children: [], kasuga_bone: { ik_role: name }, kasuga_components: {},
+      };
+      if (i > 0) { group.parent = groups[i - 1]; groups[i - 1].children.push(group); }
+      groups.push(group); hinges.push(name);
+    }
+    const tip = { uuid: "70000000-0000-4000-8000-000000000001", name: "tip_long", origin: [0, count * 8, 0],
+      rotation: [0, 0, 0], export: true, children: [], kasuga_bone: { ik_role: "tip_long" }, kasuga_components: {} };
+    tip.parent = groups[count - 1]; groups[count - 1].children.push(tip);
+    const goal = { uuid: "70000000-0000-4000-8000-000000000002", name: "goal_long", origin: [8, count * 8, 0],
+      rotation: [0, 0, 0], export: true, children: [], kasuga_bone: { ik_role: "goal_long" }, kasuga_components: {} };
+    groups.push(tip, goal);
+    const asset = core.createIkAsset([...hinges, "tip_long", "goal_long"]);
+    return { groups, asset, ik: core.captureIk(asset, groups),
+      bones: groups.map(g => ({ ...g.kasuga_bone, id: g.uuid, name: g.name, parent: g.parent?.uuid ?? null,
+        pivot: g.origin.slice(), components: {} })) };
+  };
+  for (const count of [1, 5, 7, 32]) {
+    const f = longFixture(count), chain = f.ik.asset.chains[0];
+    assert.equal(chain.links.length, count);
+    assert.deepEqual(chain.solver.variable_scales, Array(count).fill(1));
+    assert.deepEqual(core.captureIk(f.asset, f.groups), f.ik);
+    const data = { version: 1, bones: f.bones, emitters: [], lights: [], bindings: [], ik: f.ik };
+    assert.deepEqual(core.validate(data), data);
+    const model = { elements: [] };
+    core.attachExtension(model, data, "bbmodel");
+    assert.deepEqual(core.readExtension(model, "bbmodel").ik.asset.chains[0].links.length, count);
+  }
+  const five = longFixture(5), hinge = { id: "70000000-0000-4000-8000-0000000000aa", name: "arm_j6" };
+  const grown = core.appendIkChainLink(five.ik, "arm", hinge);
+  assert.deepEqual(grown.asset.chains[0].links.at(-1), { role: "arm_j6", type: "HINGE", reference: "BIND",
+    frame_orientation: [0, 0, 0, 1], axis: [0, 0, 1], reference_direction: [1, 0, 0], min: -180, max: 180 });
+  assert.deepEqual(grown.asset.chains[0].solver.variable_scales, [1, 1, 1, 1, 1, 1]);
+  assert.equal(grown.role_bindings.arm_j6, hinge.id);
+  assert.deepEqual(grown.asset.roles.at(-1), "arm_j6");
+  const trimmed = core.removeIkChainLink(grown, "arm");
+  assert.deepEqual(trimmed, five.ik);
+  // The removed tail keeps its Group and only loses the role tag.
+  const withTail = [...five.groups, { uuid: hinge.id, name: "arm_j6", origin: [0, 0, 0], export: true,
+    children: [], kasuga_bone: { ik_role: "arm_j6" }, kasuga_components: {} }];
+  core.hydrateIk(trimmed, withTail);
+  assert.equal(withTail.at(-1).kasuga_bone.ik_role, undefined);
+  const single = longFixture(1).ik;
+  assert.throws(() => core.removeIkChainLink(single, "arm"), /at least one HINGE/);
+  const wideFixture = longFixture(32), wide = wideFixture.ik;
+  assert.throws(() => core.appendIkChainLink(wide, "arm", hinge), /at most 32/);
+  const tooWide = copy(wide);
+  tooWide.asset.chains[0].links.push({ ...tooWide.asset.chains[0].links[0], role: "extra" });
+  assert.throws(() => core.validateIk(tooWide, wideFixture.bones), /1 to 32/);
 });
 
 test("adding an IK target repoints the chain, releases the old goal and deletes only orphans", () => {

@@ -263,15 +263,24 @@
     }
     throw Error(`${path}.root: UUID ${baseId} must be an ancestor of tip ${tipId}`);
   }
+  // Chain length is authored data: the game side accepts up to 32 hinges
+  // (DlsSolverProvider.MAX_HINGES) and needs one variable scale per hinge.
+  const IK_MAX_HINGES = 32;
+  function hingeLink(role) {
+    return { role, type: "HINGE", reference: "BIND", frame_orientation: [0, 0, 0, 1],
+      axis: [0, 0, 1], reference_direction: [1, 0, 0], min: -180, max: 180 };
+  }
   function createIkAsset(roles, id = "arm") {
-    if (!Array.isArray(roles) || roles.length !== 8) throw Error("ik.roles: six hinges, tip and goal required");
+    if (!Array.isArray(roles) || roles.length < 3 || roles.length > IK_MAX_HINGES + 2)
+      throw Error(`ik.roles: 1 to ${IK_MAX_HINGES} hinges, tip and goal required`);
+    const hinges = roles.slice(0, -2);
     return {
       format_version: 1, units: { length: "pixel", angle: "degree" }, roles: roles.slice(),
-      chains: [{ id, root: roles[0], effector_role: roles[6], target_id: `${id}_goal`,
-        links: roles.slice(0, 6).map(role => ({ role, type: "HINGE", reference: "BIND",
-          frame_orientation: [0, 0, 0, 1], axis: [0, 0, 1], reference_direction: [1, 0, 0], min: -180, max: 180 })),
-        effector_offset: identityPose(), failure_policy: "KEEP_LAST_VALID", pose_policy: "COMPOSE", solver: clone(IK_SOLVER) }],
-      targets: [{ id: `${id}_goal`, mode: "POSE", source_kind: "BONE", source_role: roles[7],
+      chains: [{ id, root: hinges[0], effector_role: roles[roles.length - 2], target_id: `${id}_goal`,
+        links: hinges.map(hingeLink),
+        effector_offset: identityPose(), failure_policy: "KEEP_LAST_VALID", pose_policy: "COMPOSE",
+        solver: { ...clone(IK_SOLVER), variable_scales: hinges.map(() => 1) } }],
+      targets: [{ id: `${id}_goal`, mode: "POSE", source_kind: "BONE", source_role: roles[roles.length - 1],
         source_offset: identityPose(), mask: Object.fromEntries(IK_MASK.map(key => [key, true])),
         weights: { position: 1, orientation: 1 } }], diamonds: [],
     };
@@ -301,6 +310,36 @@
       asset.roles = [...new Set([...asset.roles, ...roles])];
     }
     return { asset, role_bindings: bindings };
+  }
+  // Tail-only growth and trim: the format needs one contiguous base→tip path,
+  // so middle joints can neither be inserted nor removed.
+  function appendIkChainLink(ik, chainId, hinge) {
+    identifier(chainId, "ik.asset.chains.id");
+    if (!hinge?.id) throw Error("ik.links.role: missing Group UUID");
+    identifier(hinge.name, "ik.links.name");
+    const result = clone(ik), a = result.asset, chain = a.chains.find(c => c.id === chainId);
+    if (!chain) throw Error("ik.asset.chains.id: missing chain " + chainId);
+    if (chain.links.length >= IK_MAX_HINGES)
+      throw Error(`ik.asset.chains.${chainId}.links: at most ${IK_MAX_HINGES} HINGE links`);
+    const role = uniqueIkName(hinge.name, new Set(a.roles));
+    result.role_bindings[role] = hinge.id;
+    a.roles.push(role);
+    chain.links.push(hingeLink(role));
+    chain.solver.variable_scales.push(1);
+    return result;
+  }
+  function removeIkChainLink(ik, chainId) {
+    identifier(chainId, "ik.asset.chains.id");
+    const result = clone(ik), a = result.asset, chain = a.chains.find(c => c.id === chainId);
+    if (!chain) throw Error("ik.asset.chains.id: missing chain " + chainId);
+    if (chain.links.length <= 1) throw Error(`ik.asset.chains.${chainId}.links: at least one HINGE required`);
+    chain.links.pop();
+    chain.solver.variable_scales.pop();
+    const used = new Set(a.chains.flatMap(c => [c.root, c.effector_role, ...c.links.map(j => j.role)]));
+    a.targets.forEach(t => used.add(t.source_role));
+    a.roles = a.roles.filter(r => used.has(r));
+    result.role_bindings = Object.fromEntries(a.roles.map(r => [r, result.role_bindings[r]]));
+    return result;
   }
   function removeIkChain(ik, id) {
     const result = clone(ik), a = result.asset;
@@ -355,14 +394,19 @@
   }
   // Panel menu structures stay pure so condition and disable rules are testable.
   // A disabled entry carries the reason that the host menu shows as its tooltip.
+  const IK_HINGE_ADD = "在链尾插入一节 HINGE，tip 挂到新关节下";
+  const IK_HINGE_REMOVE = "删除链尾的 HINGE，tip 挂回上一节；Group 保留在模型里";
   function ikContextMenu(kind, context = {}) {
     const missing = (role) => ({ disabled: true, reason: `role ${role} 没有绑定 Group` });
+    const full = (context.hinges ?? 0) >= IK_MAX_HINGES
+      ? { disabled: true, reason: `已达 ${IK_MAX_HINGES} 个 HINGE 上限` } : {};
     switch (kind) {
       case "chain":
         return [
           { id: "rename", name: "重命名链", icon: "edit", keybind: "F2" },
           { id: "select_base", name: "在大纲选择 base", icon: "account_tree",
             ...(context.baseBound ? {} : missing(context.baseRole)) },
+          { id: "add_hinge", name: "添加 HINGE（链尾）", icon: "add_link", description: IK_HINGE_ADD, ...full },
           { id: "add_target", name: "添加目标", icon: "flag",
             description: "新建一个独立空 Group 目标，并把这条链的 target_id 指向它" },
           "_",
@@ -374,6 +418,12 @@
           { id: "select_group", name: "在大纲选择该 Group", icon: "account_tree",
             ...(context.bound ? {} : missing(context.role)) },
           { id: "copy_role", name: "复制 role 名", icon: "content_copy" },
+          "_",
+          { id: "add_hinge", name: "添加 HINGE（链尾）", icon: "add_link", description: IK_HINGE_ADD, ...full },
+          { id: "delete_hinge", name: "删除关节（链尾）", icon: "delete", description: IK_HINGE_REMOVE,
+            ...(context.tail
+              ? ((context.hinges ?? 0) <= 1 ? { disabled: true, reason: "链至少保留一个 HINGE" } : {})
+              : { disabled: true, reason: "只允许从链尾删除；中间关节会破坏 base→tip 连续" }) },
         ];
       case "tip":
         return [
@@ -396,12 +446,16 @@
     return [];
   }
   function ikAddMenuItems(context = {}) {
-    const disabled = context.chainId ? {} : { disabled: true, reason: "先添加一条 IK 链" };
+    const noChain = context.chainId ? {} : { disabled: true, reason: "先添加一条 IK 链" };
+    const full = (context.hinges ?? 0) >= IK_MAX_HINGES
+      ? { disabled: true, reason: `已达 ${IK_MAX_HINGES} 个 HINGE 上限` } : noChain;
     return [
       { id: "chain", name: "添加 IK 链", icon: "link",
-        description: "选择 base、tip 与目标，创建一条六关节链" },
+        description: "选择 base、tip 与目标，创建一条 HINGE 链" },
       { id: "target", name: "添加 IK 目标", icon: "flag",
-        description: "为当前链新建独立空 Group 目标，并把 target_id 指向它", ...disabled },
+        description: "为当前链新建独立空 Group 目标，并把 target_id 指向它", ...noChain },
+      { id: "hinge", name: "添加 HINGE", icon: "add_link",
+        description: IK_HINGE_ADD, ...full },
     ];
   }
   function roleBindings(bones, roles) {
@@ -482,7 +536,8 @@
       chainIds.add(c.id);
       if (c.failure_policy !== "KEEP_LAST_VALID") throw Error(`${path}.failure_policy: only KEEP_LAST_VALID supported`);
       if (c.pose_policy !== "COMPOSE") throw Error(`${path}.pose_policy: only COMPOSE supported`);
-      if (!Array.isArray(c.links) || c.links.length !== 6) throw Error(`${path}.links: A stage requires six HINGE links and separate tip`);
+      if (!Array.isArray(c.links) || !c.links.length || c.links.length > IK_MAX_HINGES)
+        throw Error(`${path}.links: 1 to ${IK_MAX_HINGES} HINGE links and a separate tip required`);
       const root = roleBone(c.root, `${path}.root`), tip = roleBone(c.effector_role, `${path}.effector_role`);
       const collected = collectIkChain(bones, root.id, tip.id, path);
       if (collected.length !== c.links.length) throw Error(`${path}.links: chain must be contiguous base to tip`);
@@ -1139,7 +1194,8 @@
     attachExtension,
     boneHandleProfile,
     lightTint,
-    createIkAsset, appendIkChain, removeIkChain, appendIkTarget, removeIkTarget, ikContextMenu, ikAddMenuItems,
+    createIkAsset, appendIkChain, removeIkChain, appendIkChainLink, removeIkChainLink,
+    appendIkTarget, removeIkTarget, ikContextMenu, ikAddMenuItems, IK_MAX_HINGES,
     collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
     IK_PIXELS_PER_BLOCK, projectHingeAngle, hingeLocalRotation, extractHingeAngle, createDlsRuntime,
@@ -1546,17 +1602,18 @@
   function createLibIk(existing = Project.kasuga_metadata?.ik) {
     const project = Project, selected = selectedBones()[0];
     const dialog = new Dialog("kasuga_lib_ik_create", {
-      title: "新建 lib IK · 六个 HINGE + 独立 tip",
+      title: "新建 lib IK · HINGE 链 + 独立 tip",
       form: {
         id: { label: "链 id", type: "text", value: uniqueIkName("arm", new Set(existing?.asset.chains.map(c => c.id))) },
         base: { label: "第一个关节 Group（base）", type: "select", options: boneOptions(), value: groupList()[0]?.uuid },
-        tip: { label: "独立末端 Group（tip，第六关节的子组）", type: "select", options: boneOptions(), value: selected?.uuid },
+        tip: { label: "独立末端 Group（tip，最后一节的子组）", type: "select", options: boneOptions(), value: selected?.uuid },
         goal: { label: "独立空目标 Group（留空创建）", type: "select", options: boneOptions(true), value: "" },
       },
       onConfirm: guarded(values => {
         if (Project !== project) throw Error("项目已切换，请重新打开创建窗口");
         const data = capture(false), links = collectIkChain(data.bones, values.base, values.tip, `ik.asset.chains.${values.id}`);
-        if (links.length !== 6) throw Error(`ik.asset.chains.${values.id}.links: 需要六个关节；当前 ${links.length} 个`);
+        if (!links.length || links.length > IK_MAX_HINGES)
+          throw Error(`ik.asset.chains.${values.id}.links: 需要 1–${IK_MAX_HINGES} 个关节；当前 ${links.length} 个`);
         identifier(values.id, "ik.asset.chains.id");
         let goal = groupList().find(g => g.uuid === values.goal);
         if (values.goal && !goal) throw Error("ik.target.source_role: missing goal UUID");
@@ -1587,7 +1644,7 @@
         Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(candidate.ik) };
         ikTreeState.set(Project, { selected: values.id, open: new Set([values.id]), rows: new Set() });
         delete Project.kasuga_ik_hydration_error;
-        Undo.finishEdit("创建 lib IK 六关节链与目标");
+        Undo.finishEdit("创建 lib IK HINGE 链与目标");
         Project.saved = false; dialog.hide(); refreshConfig(true); Canvas.updateAll();
       }),
     });
@@ -1807,15 +1864,16 @@
   const IK_BAR_STRINGS = {
     "kasuga_ik_add.desc": "从元素类型列表中添加 IK 链或 IK 目标",
   };
-  const libIkAddState = { handlers: null, chainId: undefined };
+  const libIkAddState = { handlers: null, chainId: undefined, hinges: 0 };
   function ikAddStructure() {
-    return ikAddMenuItems({ chainId: libIkAddState.chainId }).map((spec) => ({
-      name: spec.name,
-      icon: spec.icon,
-      description: spec.disabled ? spec.reason : spec.description,
-      condition: () => !spec.disabled,
-      click: () => libIkAddState.handlers?.[spec.id === "chain" ? "addChain" : "addTarget"]?.(),
-    }));
+    return ikAddMenuItems({ chainId: libIkAddState.chainId, hinges: libIkAddState.hinges })
+      .map((spec) => ({
+        name: spec.name,
+        icon: spec.disabled ? "block" : spec.icon,
+        description: spec.disabled ? spec.reason : spec.description,
+        disabled: !!spec.disabled,
+        click: spec.disabled ? () => {} : () => libIkAddState.handlers?.[spec.id]?.(),
+      }));
   }
   function createLibIkBar() {
     Language?.addTranslations?.("en", IK_BAR_STRINGS);
@@ -1827,7 +1885,7 @@
       side_menu: new Menu(ikAddStructure),
       click() {
         for (const item of ikAddStructure()) {
-          if (!Condition(item.condition)) continue;
+          if (item.disabled) continue;
           return item.click();
         }
       },
@@ -2152,6 +2210,76 @@
         deleteTarget(id) {
           commitLibIk(removeIkTarget(result(), id));
         },
+        addHinge(chainId) {
+          const next = result(), chain = next.asset.chains.find((c) => c.id === chainId);
+          if (!chain) throw Error("ik.asset.chains.id: missing chain " + chainId);
+          const last = groupList().find((g) => g.uuid === next.role_bindings[chain.links.at(-1).role]),
+            tip = groupList().find((g) => g.uuid === next.role_bindings[chain.effector_role]);
+          if (!last || !tip) throw Error(`ik.asset.chains.${chainId}: missing tail Group for a new hinge`);
+          const name = uniqueIkName(chain.id + "_j" + (chain.links.length + 1), new Set(groupList().map((g) => g.name))),
+            hinge = { id: guid(), name },
+            asset = appendIkChainLink(next, chainId, hinge),
+            roleById = new Map(Object.entries(asset.role_bindings).map(([role, uuid]) => [uuid, role]));
+          // Validate the prospective hierarchy before opening an Undo edit.
+          const candidate = clone(capture(false));
+          candidate.bones.push({ id: hinge.id, name, parent: last.uuid, pivot: tip.origin?.slice?.() ?? [0, 0, 0], components: {} });
+          candidate.bones.find((b) => b.id === tip.uuid).parent = hinge.id;
+          candidate.bones.forEach((b) => {
+            delete b.ik_role;
+            if (roleById.has(b.id)) b.ik_role = roleById.get(b.id);
+          });
+          candidate.ik = asset;
+          validate(candidate);
+          stopPreview();
+          const undoGroups = groupList().slice();
+          Undo.initEdit({ groups: undoGroups, outliner: true, kasuga_metadata: true });
+          undoGroups.push(new Group({ name, origin: tip.origin?.slice?.() ?? [0, 0, 0] }, hinge.id).addTo(last).init());
+          tip.addTo(groupList().find((g) => g.uuid === hinge.id));
+          groupList().forEach((g) => {
+            g.kasuga_bone = { ...g.kasuga_bone };
+            delete g.kasuga_bone.ik_role;
+            if (roleById.has(g.uuid)) g.kasuga_bone.ik_role = roleById.get(g.uuid);
+          });
+          Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(asset) };
+          delete Project.kasuga_ik_hydration_error;
+          Undo.finishEdit("添加 HINGE");
+          Project.saved = false;
+          refreshConfig(true);
+          Canvas.updateAll();
+        },
+        deleteHinge(chainId) {
+          const next = result(), chain = next.asset.chains.find((c) => c.id === chainId);
+          if (!chain) throw Error("ik.asset.chains.id: missing chain " + chainId);
+          if (chain.links.length <= 1) throw Error(`ik.asset.chains.${chainId}.links: at least one HINGE required`);
+          const previous = groupList().find((g) => g.uuid === next.role_bindings[chain.links.at(-2).role]),
+            tip = groupList().find((g) => g.uuid === next.role_bindings[chain.effector_role]);
+          if (!previous || !tip) throw Error(`ik.asset.chains.${chainId}: missing previous Group for the tip`);
+          const asset = removeIkChainLink(next, chainId),
+            roleById = new Map(Object.entries(asset.role_bindings).map(([role, uuid]) => [uuid, role]));
+          const candidate = clone(capture(false));
+          candidate.bones.find((b) => b.id === tip.uuid).parent = previous.uuid;
+          candidate.bones.forEach((b) => {
+            delete b.ik_role;
+            if (roleById.has(b.id)) b.ik_role = roleById.get(b.id);
+          });
+          candidate.ik = asset;
+          validate(candidate);
+          stopPreview();
+          Undo.initEdit({ groups: groupList().slice(), outliner: true, kasuga_metadata: true });
+          // The removed Group stays in the model; only the role tag is reclaimed.
+          tip.addTo(previous);
+          groupList().forEach((g) => {
+            g.kasuga_bone = { ...g.kasuga_bone };
+            delete g.kasuga_bone.ik_role;
+            if (roleById.has(g.uuid)) g.kasuga_bone.ik_role = roleById.get(g.uuid);
+          });
+          Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(asset) };
+          delete Project.kasuga_ik_hydration_error;
+          Undo.finishEdit("删除链尾关节");
+          Project.saved = false;
+          refreshConfig(true);
+          Canvas.updateAll();
+        },
         addTarget(chainId) {
           const next = result(), chain = next.asset.chains.find((c) => c.id === chainId);
           if (!chain) throw Error("ik.asset.chains.id: missing chain " + chainId);
@@ -2448,12 +2576,22 @@
                   rename: () => this.renameRole(joint.role),
                   select_group: () => this.act(() => this.selectRole(joint.role)),
                   copy_role: () => this.act(() => this.copyRole(joint.role)),
+                  add_hinge: () => this.act(() => this.addHinge(c.id)),
+                  delete_hinge: () => this.act(() => this.deleteHinge(c.id)),
                 },
                 {
                   role: joint.role,
                   bound: !!groupList().find((g) => g.uuid === draft.role_bindings[joint.role]),
+                  hinges: c.links.length,
+                  tail: i === c.links.length - 1,
                 },
               );
+            jointNode.clickSelect = () => {
+              view.changed(() => {
+                state.selected = key;
+              });
+              jointNode.isOpen = !jointNode.isOpen;
+            };
             return jointNode;
           });
           const tip = roleBranch(
@@ -2494,6 +2632,12 @@
                 bound: !!groupList().find((g) => g.uuid === draft.role_bindings[c.effector_role]),
               },
             );
+          tip.clickSelect = () => {
+            view.changed(() => {
+              state.selected = key;
+            });
+            tip.isOpen = !tip.isOpen;
+          };
           children.push(tip);
           const labels = {
             position_tolerance: "位置容差 / px",
@@ -2641,12 +2785,14 @@
               {
                 rename: () => this.focusChainName(node),
                 select_base: () => this.act(() => this.selectRole(c.root)),
+                add_hinge: () => this.act(() => this.addHinge(c.id)),
                 add_target: () => this.act(() => this.addTarget(c.id)),
                 delete: () => this.act(() => this.deleteChain(c.id)),
               },
               {
                 baseRole: c.root,
                 baseBound: !!groupList().find((g) => g.uuid === draft.role_bindings[c.root]),
+                hinges: c.links.length,
               },
             );
           return h(TreeItem, {
@@ -2670,7 +2816,7 @@
           },
           rows,
         );
-        const heading = h("h3", "lib IK · DLS 六关节");
+        const heading = h("h3", "lib IK · DLS");
         // Same native checkbox renderer as FormElement.types.checkbox/style toggle_switch.
         const previewSwitch = h("div", {class: "dialog_bar"}, [
           h("label", {attrs: {for: "kasuga-lib-ik-preview"}}, "IK 预览"),
@@ -2737,15 +2883,21 @@
     });
     libIkVue.$mount(container);
     // The add toolbar drives the current draft, so it is re-pointed on every render.
+    const selectedChain = a ? a.chains.find((c) => c.id === state.selected) || a.chains[0] : undefined;
     libIkAddState.handlers = {
-      addChain: () => libIkVue.act(() => createLibIk(draft ? result() : undefined)),
-      addTarget: () => libIkVue.act(() => {
-        const chainId = state.selected ?? a?.chains[0]?.id;
+      chain: () => libIkVue.act(() => createLibIk(draft ? result() : undefined)),
+      target: () => libIkVue.act(() => {
+        const chainId = selectedChain?.id;
         if (!chainId) throw Error("先添加一条 IK 链");
         libIkVue.addTarget(chainId);
       }),
+      hinge: () => libIkVue.act(() => {
+        if (!selectedChain) throw Error("先添加一条 IK 链");
+        libIkVue.addHinge(selectedChain.id);
+      }),
     };
-    libIkAddState.chainId = a ? state.selected ?? a.chains[0].id : undefined;
+    libIkAddState.chainId = selectedChain?.id;
+    libIkAddState.hinges = selectedChain?.links.length ?? 0;
     mountLibIkBar(libIkVue.$el);
     return !!existing;
   }
