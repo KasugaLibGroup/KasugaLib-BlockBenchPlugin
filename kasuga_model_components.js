@@ -45,6 +45,176 @@
     variable_scales: [1, 1, 1, 1, 1, 1], seed_strategy: "current",
   };
   const identityPose = () => ({ position: [0, 0, 0], orientation: [0, 0, 0, 1] });
+  // IkAssetJsonDecoder.PIXELS_PER_BLOCK and KsgBbModelLoader.BlockBenchTransform.
+  const IK_PIXELS_PER_BLOCK = 16, IK_RAD = Math.PI / 180;
+  function ikQuatMultiply(a, b, out) {
+    const x = a[0], y = a[1], z = a[2], w = a[3], X = b[0], Y = b[1], Z = b[2], W = b[3];
+    out[0] = w * X + x * W + y * Z - z * Y;
+    out[1] = w * Y - x * Z + y * W + z * X;
+    out[2] = w * Z + x * Y - y * X + z * W;
+    out[3] = w * W - x * X - y * Y - z * Z;
+    return out;
+  }
+  function ikQuatInverse(q, out) {
+    out[0] = -q[0]; out[1] = -q[1]; out[2] = -q[2]; out[3] = q[3]; return out;
+  }
+  function ikQuatRotate(q, v, out) {
+    const x = v[0], y = v[1], z = v[2], tx = 2 * (q[1] * z - q[2] * y),
+      ty = 2 * (q[2] * x - q[0] * z), tz = 2 * (q[0] * y - q[1] * x);
+    out[0] = x + q[3] * tx + q[1] * tz - q[2] * ty;
+    out[1] = y + q[3] * ty + q[2] * tx - q[0] * tz;
+    out[2] = z + q[3] * tz + q[0] * ty - q[1] * tx; return out;
+  }
+  // Math.rint in HingeJointModel uses ties-to-even, unlike Math.round.
+  function ikRint(v) { const f = Math.floor(v), d = v - f; return d === .5 ? (f % 2 ? f + 1 : f) : Math.round(v); }
+  function projectHingeAngle(q, seed, min, max) {
+    finite(q, "hinge angle");
+    if (q >= min && q <= max) return q;
+    const period = Math.PI * 2, low = Math.ceil((min - q) / period), high = Math.floor((max - q) / period);
+    if (low <= high) return q + Math.max(low, Math.min(high, Number.isFinite(seed) ? ikRint((seed - q) / period) : low)) * period;
+    let best = q, bestDistance = Infinity, bestSeed = Infinity;
+    const base = Math.floor((min - q) / period);
+    for (let turns = base - 1; turns <= base + 2; turns++) {
+      const value = q + turns * period, d = value < min ? min - value : value > max ? value - max : 0, s = Math.abs(value - seed);
+      if (d < bestDistance - 1e-9 || (Math.abs(d - bestDistance) <= 1e-9 && s < bestSeed)) { best = value; bestDistance = d; bestSeed = s; }
+    }
+    return Math.max(min, Math.min(max, best));
+  }
+  function hingeLocalRotation(bind, joint, angle, out = [0, 0, 0, 1]) {
+    const s = Math.sin(angle / 2), axis = joint.axis, frame = joint.frame_orientation;
+    ikQuatMultiply(bind, frame, out);
+    ikQuatMultiply(out, [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(angle / 2)], out);
+    ikQuatMultiply(out, [-frame[0], -frame[1], -frame[2], frame[3]], out);
+    const n = Math.hypot(...out); for (let i = 0; i < 4; i++) out[i] /= n; return out;
+  }
+  function extractHingeAngle(bind, joint, local, seed = 0) {
+    const frame = joint.frame_orientation, q = [0, 0, 0, 1], v = [0, 0, 0];
+    ikQuatMultiply(ikQuatInverse(frame, q), [-bind[0], -bind[1], -bind[2], bind[3]], q);
+    ikQuatMultiply(q, local, q); ikQuatMultiply(q, frame, q);
+    ikQuatRotate(q, joint.reference_direction, v);
+    const axis = joint.axis, parallel = dot(axis, v); for (let i = 0; i < 3; i++) v[i] -= axis[i] * parallel;
+    const n = Math.hypot(...v), raw = n <= 1e-6 ? 0 : Math.atan2(dot(mul(v, 1 / n), cross(axis, joint.reference_direction)), Math.max(-1, Math.min(1, dot(mul(v, 1 / n), joint.reference_direction))));
+    return Number.isFinite(seed) ? raw + ikRint((seed - raw) / (2 * Math.PI)) * 2 * Math.PI : raw;
+  }
+  // Pure DlsChainKinematics / DlsSolver port. All geometry is block/radian;
+  // iteration buffers are retained by the runtime, never allocated inside FK/line search.
+  function createDlsRuntime(chain, locals, rootParent = identityPose(), effectorRelative = identityPose()) {
+    const n = chain.links.length, buffer = size => new Float64Array(size),
+      sample = () => ({position: buffer(3), orientation: buffer(4), pivots: Array.from({length: n}, () => buffer(3)), axes: Array.from({length: n}, () => buffer(3))}),
+      a = sample(), b = sample(), angles = buffer(n), trial = buffer(n), delta = buffer(n),
+      normal = buffer(n * n), lower = buffer(n * n), gradient = buffer(n), y = buffer(n),
+      row = buffer(n), error = buffer(6), p = buffer(3), q = buffer(4), localQ = buffer(4), tempQ = buffer(4), temp = buffer(3),
+      localAxes = Array.from({length: n}, () => buffer(3)), binds = locals.map(l => l.orientation.slice());
+    let lastValid = null, current = a, probe = b;
+    const offset = identityPose();
+    function configure(next) {
+      chain = next;
+      offset.position = next.effector_offset.position.map(v => v / IK_PIXELS_PER_BLOCK);
+      offset.orientation = next.effector_offset.orientation;
+      for (let i = 0; i < n; i++) ikQuatRotate(next.links[i].frame_orientation, next.links[i].axis, localAxes[i]);
+    }
+    configure(chain);
+    function evaluate(values, out = a) {
+      p.set(rootParent.position); q.set(rootParent.orientation);
+      let scale = rootParent.scale ?? 1;
+      for (let i = 0; i < n; i++) {
+        const l = locals[i], j = chain.links[i], frame = j.frame_orientation, s = Math.sin(values[i] / 2);
+        temp[0] = l.position[0] * scale; temp[1] = l.position[1] * scale; temp[2] = l.position[2] * scale;
+        ikQuatRotate(q, temp, temp); for (let k = 0; k < 3; k++) p[k] += temp[k];
+        ikQuatMultiply(binds[i], frame, localQ);
+        tempQ[0] = j.axis[0] * s; tempQ[1] = j.axis[1] * s; tempQ[2] = j.axis[2] * s; tempQ[3] = Math.cos(values[i] / 2);
+        ikQuatMultiply(localQ, tempQ, localQ); ikQuatInverse(frame, tempQ); ikQuatMultiply(localQ, tempQ, localQ);
+        ikQuatMultiply(q, localQ, q);
+        const normQ = Math.hypot(q[0], q[1], q[2], q[3]); for (let k = 0; k < 4; k++) q[k] /= normQ;
+        scale *= l.scale ?? 1; out.pivots[i].set(p); ikQuatRotate(q, localAxes[i], out.axes[i]);
+      }
+      for (const pose of [effectorRelative, offset]) {
+        for (let k = 0; k < 3; k++) temp[k] = pose.position[k] * scale;
+        ikQuatRotate(q, temp, temp); for (let k = 0; k < 3; k++) p[k] += temp[k];
+        ikQuatMultiply(q, pose.orientation, q); scale *= pose.scale ?? 1;
+      }
+      out.position.set(p); out.orientation.set(q); return out;
+    }
+    function residual(s, goal, target) {
+      for (let k = 0; k < 3; k++) error[k] = goal.position[k] - s.position[k];
+      ikQuatInverse(s.orientation, tempQ); ikQuatMultiply(goal.orientation, tempQ, tempQ);
+      const nq = Math.hypot(tempQ[0], tempQ[1], tempQ[2], tempQ[3]), sign = tempQ[3] < 0 ? -1 : 1; for (let k = 0; k < 4; k++) tempQ[k] *= sign / nq;
+      const sn = Math.hypot(tempQ[0], tempQ[1], tempQ[2]), factor = sn < 1e-12 ? 0 : 2 * Math.atan2(sn, Math.abs(tempQ[3])) / sn;
+      for (let k = 0; k < 3; k++) error[k + 3] = tempQ[k] * factor;
+      let ep = 0, er = 0;
+      for (let k = 0; k < 6; k++) if (target.mask[IK_MASK[k]] && target.weights[k < 3 ? "position" : "orientation"] > 0) {
+        if (k < 3) ep += error[k] * error[k]; else er += error[k] * error[k];
+      }
+      return [Math.sqrt(ep), Math.sqrt(er)];
+    }
+    function solve(goal, target, seed = locals.map((l, i) => extractHingeAngle(binds[i], chain.links[i], l.orientation, 0))) {
+      const settings = chain.solver, characteristic = settings.characteristic_length / IK_PIXELS_PER_BLOCK,
+        positionTolerance = settings.position_tolerance / IK_PIXELS_PER_BLOCK, orientationTolerance = settings.orientation_tolerance * IK_RAD,
+        translationStep = settings.max_translation_step / IK_PIXELS_PER_BLOCK, rotationStep = settings.max_rotation_step * IK_RAD,
+        scales = settings.variable_scales, positionActive = target.weights.position > 0 && IK_MASK.slice(0, 3).some(k => target.mask[k]);
+      const satisfied = r => r[0] <= positionTolerance && r[1] <= orientationTolerance,
+        weighted = r => target.weights.position * r[0] ** 2 + target.weights.orientation * (characteristic * r[1]) ** 2;
+      for (let i = 0; i < n; i++) angles[i] = projectHingeAngle(settings.seed_strategy === "bind" ? 0 : seed[i], 0, chain.links[i].min * IK_RAD, chain.links[i].max * IK_RAD);
+      let work = 1, iterations = 0, status = "STALLED";
+      evaluate(angles, current); let r = residual(current, goal, target);
+      if (satisfied(r)) status = "SATISFIED";
+      while (status !== "SATISFIED" && iterations < settings.iterations) {
+        if (work + 1 > settings.total_step_budget) { status = "BUDGET_EXHAUSTED"; break; }
+        work++; normal.fill(0); gradient.fill(0); residual(current, goal, target);
+        for (let k = 0; k < 6; k++) {
+          const weight = target.weights[k < 3 ? "position" : "orientation"];
+          if (!target.mask[IK_MASK[k]] || weight <= 0) continue;
+          const w = Math.sqrt(weight) * (k < 3 ? 1 : characteristic);
+          for (let i = 0; i < n; i++) {
+            const axis = current.axes[i], pivot = current.pivots[i];
+            for (let c = 0; c < 3; c++) temp[c] = current.position[c] - pivot[c];
+            const column = k === 0 ? axis[1] * temp[2] - axis[2] * temp[1] : k === 1 ? axis[2] * temp[0] - axis[0] * temp[2] : k === 2 ? axis[0] * temp[1] - axis[1] * temp[0] : axis[k - 3];
+            row[i] = column * scales[i] * w;
+          }
+          for (let i = 0; i < n; i++) { gradient[i] += row[i] * error[k] * w; for (let j = 0; j < n; j++) normal[i * n + j] += row[i] * row[j]; }
+        }
+        const lambda = settings.damping * characteristic || 1e-6; for (let i = 0; i < n; i++) normal[i * n + i] += lambda * lambda;
+        lower.fill(0); let singular = false;
+        for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) {
+          let sum = normal[i * n + j]; for (let k = 0; k < j; k++) sum -= lower[i * n + k] * lower[j * n + k];
+          if (i === j && (!(sum > 1e-12) || !Number.isFinite(sum))) { singular = true; break; }
+          lower[i * n + j] = i === j ? Math.sqrt(sum) : sum / lower[j * n + j];
+        }
+        if (singular) break;
+        for (let i = 0; i < n; i++) { let sum = gradient[i]; for (let k = 0; k < i; k++) sum -= lower[i * n + k] * y[k]; y[i] = sum / lower[i * n + i]; }
+        for (let i = n - 1; i >= 0; i--) { let sum = y[i]; for (let k = i + 1; k < n; k++) sum -= lower[k * n + i] * delta[k]; delta[i] = sum / lower[i * n + i]; }
+        let largest = 0; for (let i = 0; i < n; i++) { delta[i] *= scales[i]; largest = Math.max(largest, Math.abs(delta[i])); }
+        let factor = largest > rotationStep ? rotationStep / largest : 1; temp.fill(0);
+        if (positionActive && translationStep > 0) {
+          for (let i = 0; i < n; i++) { const axis = current.axes[i], pivot = current.pivots[i], x = current.position[0] - pivot[0], Y = current.position[1] - pivot[1], z = current.position[2] - pivot[2];
+            temp[0] += (axis[1] * z - axis[2] * Y) * delta[i]; temp[1] += (axis[2] * x - axis[0] * z) * delta[i]; temp[2] += (axis[0] * Y - axis[1] * x) * delta[i]; }
+          const d = Math.hypot(temp[0], temp[1], temp[2]); if (d > translationStep) factor = Math.min(factor, translationStep / d);
+        }
+        if (!(factor > 0) || !Number.isFinite(factor) || largest * factor < 1e-9) break;
+        for (let i = 0; i < n; i++) delta[i] *= factor;
+        const oldError = weighted(r); let accepted = false;
+        for (let attempt = 0; attempt <= 8; attempt++) {
+          if (attempt) {
+            let step = 0; for (let i = 0; i < n; i++) { delta[i] *= .5; step = Math.max(step, Math.abs(delta[i])); }
+            if (step < 1e-9) break;
+          }
+          for (let i = 0; i < n; i++) trial[i] = projectHingeAngle(angles[i] + delta[i], angles[i], chain.links[i].min * IK_RAD, chain.links[i].max * IK_RAD);
+          if (work + 1 > settings.total_step_budget) { status = "BUDGET_EXHAUSTED"; break; }
+          work++; evaluate(trial, probe);
+          if (positionActive && translationStep > 0 && Math.hypot(probe.position[0] - current.position[0], probe.position[1] - current.position[1], probe.position[2] - current.position[2]) > translationStep * 1.0001) continue;
+          const next = residual(probe, goal, target);
+          if (!(weighted(next) <= oldError - Math.max(1e-12, oldError * 1e-10))) continue;
+          angles.set(trial); const swap = current; current = probe; probe = swap; r = next; iterations++; accepted = true; break;
+        }
+        if (status === "BUDGET_EXHAUSTED" || !accepted) break;
+        if (satisfied(r)) status = "SATISFIED";
+      }
+      // Runtime's KEEP_LAST_VALID commits only satisfied, legal candidates.
+      if (status === "SATISFIED") lastValid = Array.from(angles);
+      return {status, angles: lastValid?.slice() ?? null, candidate: Array.from(angles), positionResidual: r[0], orientationResidual: r[1], iterations, workUnits: work, position: Array.from(current.position), orientation: Array.from(current.orientation)};
+    }
+    return {configure, evaluate, solve, locals, rootParent, effectorRelative, get lastValid() { return lastValid; }};
+  }
   function identifier(value, path) {
     if (typeof value !== "string" || !value.trim()) throw Error(`${path}: nonempty identifier required`);
   }
@@ -883,6 +1053,7 @@
     lightTint,
     createIkAsset, appendIkChain, removeIkChain, collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
+    IK_PIXELS_PER_BLOCK, projectHingeAngle, hingeLocalRotation, extractHingeAngle, createDlsRuntime,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (typeof Plugin === "undefined") return;
@@ -1088,7 +1259,7 @@
     Canvas.updateAll();
   }
   function exportModel(kind, event) {
-    stopPreview();
+    if (preview?.libIk) preview.restore(); else stopPreview();
     let data = capture();
     if (!active(data)) return;
     if (data.version !== 1) {
@@ -1256,7 +1427,8 @@
     if (key === "joint_max") return c?.joint?.rotation_max ?? fallback;
     return c?.[key] ?? fallback;
   }
-  function commitLibIk(ik, undoOpen = false) {
+  let committingLibIk = false;
+  function commitLibIk(ik, undoOpen = false, options = {}) {
     const candidates = groupList().map(g => ({ ...g, kasuga_bone: clone(g.kasuga_bone || {}) }));
     if (ik) hydrateIk(ik, candidates);
     else candidates.forEach(g => { delete g.kasuga_bone.ik_role; });
@@ -1267,15 +1439,17 @@
       return { ...b, parent: g.parent?.uuid ?? null, ik_role: g.kasuga_bone.ik_role };
     });
     validate(data);
-    stopPreview();
+    if (preview?.libIk && captured) preview.restore(); else stopPreview();
     if (!undoOpen) Undo.initEdit({ groups: groupList().slice(), kasuga_metadata: true });
     for (const g of groupList()) g.kasuga_bone = clone(candidates.find(c => c.uuid === g.uuid).kasuga_bone);
     Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: captured };
     if (!captured) delete Project.kasuga_metadata.ik;
     delete Project.kasuga_ik_hydration_error;
-    Undo.finishEdit("编辑 lib IK 资产");
+    committingLibIk = options.refresh === false;
+    try { if (options.finishUndo !== false) Undo.finishEdit("编辑 lib IK 资产"); }
+    finally { committingLibIk = false; }
     Project.saved = false;
-    refreshConfig(true);
+    if (options.refresh !== false) refreshConfig(true);
   }
   const ikTreeState = new WeakMap();
   function createLibIk(existing = Project.kasuga_metadata?.ik) {
@@ -1332,14 +1506,14 @@
   const coordinateToolbars = new Set(),
     pendingCoordinateRows = new Map();
   let coordinateSerial = 0;
-  function coordinateTransaction(commit) {
+  function coordinateTransaction(commit, options = {}) {
     const project = Project;
     let open = false;
     return {
       before() {
         if (open) return;
         if (Project !== project) throw Error("项目已切换，请重新编辑");
-        stopPreview();
+        if (options.preservePreview && preview?.libIk) preview.restore(); else stopPreview();
         Undo.initEdit({
           groups: groupList().slice(),
           outliner: true,
@@ -1354,8 +1528,8 @@
           commit();
         } catch (error) {
           Undo.cancelEdit();
-          refreshConfig(true);
-          report(error);
+          if (options.onError) options.onError(error);
+          else { refreshConfig(true); report(error); }
         } finally {
           open = false;
         }
@@ -1366,6 +1540,7 @@
           open = false;
         }
       },
+      get open() { return open; },
     };
   }
   function mountCoordinateToolbar(parent, label, get, change, options = {}) {
@@ -1702,16 +1877,37 @@
           .map((g) => [g.uuid, { name: g.name, icon: "folder" }]),
       ]);
     const TreeItem = libIkTreeComponent();
-    const coordinateEdit = coordinateTransaction(() => {
+    let liveTimer;
+    const liveError = (error) => {
+      if (libIkVue) libIkVue.status = error.message;
+      if (preview?.project === project && preview.libIk) preview.validationError = error.message;
+    };
+    const applyDraft = (undoOpen = false, finishUndo = true) => {
+      if (Project !== project) throw Error("项目已切换，请重新编辑");
       const savedState = nextState();
-      commitLibIk(result(), true); ikTreeState.set(project, savedState); refreshConfig(true);
-    });
+      const next = result();
+      ikTreeState.set(project, savedState);
+      if (undoOpen || JSON.stringify(next) !== JSON.stringify(Project.kasuga_metadata?.ik)) commitLibIk(next, undoOpen, {refresh: false, finishUndo});
+      if (preview?.libIk) preview.validationError = "";
+      if (libIkVue) libIkVue.status = "";
+    };
+    const coordinateEdit = coordinateTransaction(() => {
+      clearTimeout(liveTimer);
+      applyDraft(true);
+    }, {preservePreview: true, onError: liveError});
     libIkVue = new Vue({
-      data: () => ({ draft, revision: 0, status: "" }),
+      data: () => ({ draft, revision: 0, status: preview?.validationError || "", previewActive: !!preview?.libIk }),
       methods: {
         changed(fn) {
           fn();
           this.revision++;
+          if (preview?.project === project && preview.libIk && draft) {
+            clearTimeout(liveTimer);
+            liveTimer = setTimeout(() => {
+              if (!preview?.libIk || Project !== project) return;
+              try { applyDraft(coordinateEdit.open, !coordinateEdit.open); } catch (error) { liveError(error); }
+            }, 50);
+          }
         },
         act(fn) {
           try {
@@ -1736,6 +1932,7 @@
       updated() {
         this.labelInputs();
       },
+      beforeDestroy() { clearTimeout(liveTimer); },
       render(h) {
         const view = this;
         void this.revision;
@@ -2148,9 +2345,19 @@
           rows,
         );
         const heading = h("h3", "lib IK · DLS 六关节");
+        // Same native checkbox renderer as FormElement.types.checkbox/style toggle_switch.
+        const previewSwitch = h("div", {class: "dialog_bar"}, [
+          h("label", {attrs: {for: "kasuga-lib-ik-preview"}}, "IK 预览"),
+          h("input", {class: "focusable_input toggle_switch", attrs: {id: "kasuga-lib-ik-preview", type: "checkbox", disabled: !draft, "aria-label": "IK 预览"},
+            domProps: {checked: this.previewActive}, on: {change: (event) => this.act(() => {
+              try { if (event.target.checked) { if (!preview) startPreview(); } else stopPreview(); }
+              finally { this.previewActive = !!preview?.libIk; event.target.checked = this.previewActive; }
+            })}}),
+        ]);
         if (!draft)
           return h("section", { class: "kasuga-lib-ik" }, [
             heading,
+            previewSwitch,
             buttonNode("新建 lib IK 链…", () => createLibIk(), "create-lib-ik"),
             list,
             h(
@@ -2197,12 +2404,13 @@
         );
         return h("section", { class: "kasuga-lib-ik" }, [
           heading,
+          previewSwitch,
           buttonNode("添加 IK 链", () => createLibIk(result()), "create-lib-ik"),
           form,
           h(
             "p",
             { class: "kasuga-hint" },
-            "保存并导出 bbmodel；本阶段不提供六维 DLS 视窗求解预览。",
+            "预览时可用原生工具移动 / 旋转目标；参数自动校验并应用，失败保留上一次合法姿态。",
           ),
           h("div", { class: "kasuga-row" }, [
             buttonNode("自动同步设置", configureSync),
@@ -3263,7 +3471,7 @@
           onUnselect() {
             endDrag(false);
             picking = null;
-            stopPreview();
+            if (!preview?.libIk) stopPreview();
             disposeEditor();
           },
         }),
@@ -3341,7 +3549,7 @@
       "load_project",
     ])
       listen(Blockbench, event, () => {
-        if (!drag && !picking) {
+        if (!drag && !picking && !committingLibIk) {
           restoreSync();
           refreshConfig(true);
         }
@@ -3655,6 +3863,7 @@
     if (!preview) return;
     const old = preview;
     preview = null;
+    if (libIkVue) libIkVue.previewActive = false;
     old.restore();
     old.restoreHierarchy();
     old.overlay.removeFromParent
@@ -3674,7 +3883,7 @@
     const data = validate(capture()),
       project = Project,
       groups = new Map(groupList().map((g) => [g.uuid, g]));
-    if (data.ik) throw Error("lib IK 六维 DLS 预览在后续阶段提供；请导出 bbmodel 到游戏验证");
+    const libIk = !!data.ik;
     const hierarchy = [];
     // Java's editor keeps groups flat. Temporarily parent preview objects as a rig,
     // preserving their original scene parents and transforms for stop/export/Undo.
@@ -3683,6 +3892,7 @@
         if (node.mesh) {
           const obj = node.mesh;
           hierarchy.push({
+            node, origin: node.origin?.slice(), rotation: node.rotation?.slice(),
             obj,
             parent: obj.parent,
             position: obj.position.clone(),
@@ -3709,6 +3919,9 @@
         item.obj.scale.copy(item.scale);
         item.obj.updateMatrixWorld(true);
       }
+      // Native target/authoring edits made while previewing survive temporary rig teardown.
+      for (const item of hierarchy) if ((item.origin && !item.origin.every((v, i) => v === item.node.origin[i])) ||
+          (item.rotation && !item.rotation.every((v, i) => v === item.node.rotation[i]))) item.node.preview_controller?.updateTransform(item.node);
     };
     const overlay = new THREE.Group();
     overlay.name = "Kasuga component preview";
@@ -3811,6 +4024,101 @@
       poses.clear();
     };
     const worldPosition = (obj) => obj.getWorldPosition(new THREE.Vector3());
+    const runtimes = new Map(), diagnostics = new Map(), bindRotations = new Map();
+    for (const g of groups.values()) if (g.mesh) bindRotations.set(g.uuid, g.mesh.quaternion.toArray());
+    const targetIds = new Set(data.ik ? data.ik.asset.targets.map(t => data.ik.role_bindings[t.source_role]) : []);
+    const worldPose = (obj) => ({position: obj.getWorldPosition(new THREE.Vector3()).multiplyScalar(1 / IK_PIXELS_PER_BLOCK).toArray(),
+      orientation: obj.getWorldQuaternion(new THREE.Quaternion()).toArray(), scale: obj.getWorldScale(new THREE.Vector3()).x});
+    const syncHierarchy = () => {
+      if (Format.bone_rig) return;
+      for (const {node, obj} of hierarchy) {
+        const parent = sourceGroup(node), expected = parent?.mesh ?? Project.model_3d;
+        if (obj.parent !== expected) expected.add(obj);
+        if (node instanceof Group) { obj.position.fromArray(node.origin); if (parent) obj.position.sub(new THREE.Vector3().fromArray(parent.origin)); }
+      }
+    };
+    function solveLibIk() {
+      const ik = Project.kasuga_metadata?.ik;
+      if (!ik) { stopPreview(); return; }
+      const start = performance.now();
+      targetIds.clear(); ik.asset.targets.forEach(t => targetIds.add(ik.role_bindings[t.source_role]));
+      for (const chain of ik.asset.chains) {
+        const links = chain.links.map(j => groups.get(ik.role_bindings[j.role])),
+          tip = groups.get(ik.role_bindings[chain.effector_role])?.mesh,
+          target = ik.asset.targets.find(t => t.id === chain.target_id), goalObject = groups.get(ik.role_bindings[target.source_role])?.mesh;
+        if (!tip || !goalObject || links.some(g => !g?.mesh)) { preview.validationError = "IK role 绑定的 Group 已不存在"; continue; }
+        const key = links.map(g => g.uuid).join(":") + ":" + ik.role_bindings[chain.effector_role];
+        let entry = runtimes.get(chain.id);
+        if (!entry || entry.key !== key) {
+          const locals = links.map(g => ({position: g.mesh.position.toArray().map(v => v / IK_PIXELS_PER_BLOCK), orientation: bindRotations.get(g.uuid).slice(), scale: g.mesh.scale.x}));
+          const relative = links.at(-1).mesh.matrixWorld.clone().invert().multiply(tip.matrixWorld), p = new THREE.Vector3(), q = new THREE.Quaternion(), scale = new THREE.Vector3();
+          relative.decompose(p, q, scale);
+          entry = {key, runtime: createDlsRuntime(chain, locals, worldPose(links[0].mesh.parent), {position: p.multiplyScalar(1 / IK_PIXELS_PER_BLOCK).toArray(), orientation: q.toArray(), scale: scale.x}), corrections: null};
+          runtimes.set(chain.id, entry);
+        }
+        const runtime = entry.runtime; runtime.configure(chain);
+        Object.assign(runtime.rootParent, worldPose(links[0].mesh.parent));
+        const relative = links.at(-1).mesh.matrixWorld.clone().invert().multiply(tip.matrixWorld), relativeP = new THREE.Vector3(),
+          relativeQ = new THREE.Quaternion(), relativeScale = new THREE.Vector3();
+        relative.decompose(relativeP, relativeQ, relativeScale);
+        Object.assign(runtime.effectorRelative, {position: relativeP.multiplyScalar(1 / IK_PIXELS_PER_BLOCK).toArray(), orientation: relativeQ.toArray(), scale: relativeScale.x});
+        const seeds = links.map((g, i) => {
+          const obj = g.mesh, local = runtime.locals[i];
+          local.position = obj.position.toArray().map(v => v / IK_PIXELS_PER_BLOCK); local.orientation = obj.quaternion.toArray(); local.scale = obj.scale.x;
+          const input = obj.quaternion.clone(); if (entry.corrections) input.multiply(entry.corrections[i]);
+          return extractHingeAngle(bindRotations.get(g.uuid), chain.links[i], input.toArray(), 0);
+        });
+        const goal = worldPose(goalObject), offsetQ = new THREE.Quaternion().fromArray(target.source_offset.orientation),
+          offsetP = new THREE.Vector3().fromArray(target.source_offset.position).multiplyScalar(goal.scale / IK_PIXELS_PER_BLOCK).applyQuaternion(new THREE.Quaternion().fromArray(goal.orientation));
+        goal.position = new THREE.Vector3().fromArray(goal.position).add(offsetP).toArray();
+        goal.orientation = new THREE.Quaternion().fromArray(goal.orientation).multiply(offsetQ).toArray();
+        const geometryError = links.some(g => ![g.mesh.scale.x, g.mesh.scale.y, g.mesh.scale.z].every(v => Number.isFinite(v) && v > 0) ||
+          Math.abs(g.mesh.scale.x - g.mesh.scale.y) > 1e-4 || Math.abs(g.mesh.scale.x - g.mesh.scale.z) > 1e-4)
+          ? "HINGE local 必须使用有限正统一 scale" : "";
+        let result;
+        try {
+          if (preview.validationError || geometryError) result = {...diagnostics.get(chain.id), status: "INVALID_INPUT", angles: runtime.lastValid, message: geometryError};
+          else result = runtime.solve(goal, target, seeds);
+        } catch (error) {
+          result = {...diagnostics.get(chain.id), status: "INVALID_INPUT", angles: runtime.lastValid, message: error.message};
+        }
+        if (result.angles) {
+          // COMPOSE: base * inverse(base) * desired. Store only committed corrections.
+          const corrections = links.map((g, i) => {
+            const desired = new THREE.Quaternion().fromArray(hingeLocalRotation(bindRotations.get(g.uuid), chain.links[i], result.angles[i]));
+            const correction = g.mesh.quaternion.clone().invert().multiply(desired);
+            g.mesh.quaternion.multiply(correction); g.mesh.updateMatrixWorld(true); return correction;
+          });
+          if (result.status === "SATISFIED") entry.corrections = corrections;
+          else if (entry.corrections) {
+            // Failure replays the last committed correction; changed axes/limits cannot reinterpret it.
+            links.forEach((g, i) => {g.mesh.quaternion.copy(poses.get(g.mesh).baseQ).multiply(entry.corrections[i]); g.mesh.updateMatrixWorld(true);});
+          }
+        }
+        if (result.status !== "SATISFIED") {
+          // Runtime residuals describe the pose actually retained by KEEP_LAST_VALID.
+          const actual = worldPose(tip), orientation = new THREE.Quaternion().fromArray(actual.orientation),
+            tcp = new THREE.Vector3().fromArray(chain.effector_offset.position).multiplyScalar(actual.scale / IK_PIXELS_PER_BLOCK).applyQuaternion(orientation)
+              .add(new THREE.Vector3().fromArray(actual.position));
+          orientation.multiply(new THREE.Quaternion().fromArray(chain.effector_offset.orientation));
+          const relative = new THREE.Quaternion().fromArray(goal.orientation).multiply(orientation.clone().invert()).normalize();
+          if (relative.w < 0) relative.set(-relative.x, -relative.y, -relative.z, -relative.w);
+          const sn = Math.hypot(relative.x, relative.y, relative.z), factor = sn < 1e-12 ? 0 : 2 * Math.atan2(sn, Math.abs(relative.w)) / sn,
+            error = [goal.position[0] - tcp.x, goal.position[1] - tcp.y, goal.position[2] - tcp.z, relative.x * factor, relative.y * factor, relative.z * factor];
+          let ep = 0, er = 0;
+          error.forEach((v, i) => { if (target.mask[IK_MASK[i]] && target.weights[i < 3 ? "position" : "orientation"] > 0) { if (i < 3) ep += v * v; else er += v * v; } });
+          result = {...result, candidatePositionResidual: result.positionResidual, candidateOrientationResidual: result.orientationResidual,
+            positionResidual: Math.sqrt(ep), orientationResidual: Math.sqrt(er), position: tcp.toArray(), orientation: orientation.toArray()};
+        }
+        diagnostics.set(chain.id, result);
+      }
+      for (const id of runtimes.keys()) if (!ik.asset.chains.some(c => c.id === id)) runtimes.delete(id);
+      preview.solveMilliseconds = performance.now() - start;
+      if (libIkVue && performance.now() - (preview.statusTime || 0) > 250) {
+        libIkVue.status = preview.validationError || [...diagnostics].map(([id, r]) => r.message || `${id}: ${r.status} · p=${r.positionResidual?.toFixed(6) ?? "—"} block · R=${r.orientationResidual?.toFixed(6) ?? "—"} rad`).join("；");
+        preview.statusTime = performance.now();
+      }
+    }
     const applyWorldRotation = (obj, q) => {
       const parentQ =
         obj.parent?.getWorldQuaternion(new THREE.Quaternion()) ??
@@ -3832,9 +4140,10 @@
       last = now;
       accumulator = Math.min(accumulator + dt, 0.1);
       restore();
+      if (libIk) syncHierarchy();
       for (const g of groups.values()) {
         const obj = g.mesh;
-        if (obj)
+        if (obj && !targetIds.has(g.uuid))
           poses.set(obj, {
             baseQ: obj.quaternion.clone(),
             baseP: obj.position.clone(),
@@ -3843,6 +4152,8 @@
           });
       }
       Canvas.scene.updateMatrixWorld(true);
+      if (libIk) solveLibIk();
+      if (!preview) return;
       const solveIk = (b, goal) => {
         const ik = b.components?.ik;
         if (!ik) return;
@@ -4001,7 +4312,9 @@
       restoreHierarchy,
       tick,
       data,
+      libIk, runtimes, diagnostics, poses, syncHierarchy, validationError: "", solveMilliseconds: 0,
     };
+    if (libIkVue) libIkVue.previewActive = libIk;
     tick();
   }
   function listen(target, event, callback) {
@@ -4085,6 +4398,15 @@
         ["bedrock", "bedrock"],
       ])
         if (Codecs[id]) {
+          const codec = Codecs[id], compile = codec.compile;
+          const compileWithoutPreview = function (...args) {
+            const running = preview?.libIk && preview.project === Project ? preview : null;
+            if (running) { running.restore(); running.restoreHierarchy(); }
+            try { return compile.apply(this, args); }
+            finally { if (running && preview === running) { running.syncHierarchy(); running.tick(0); } }
+          };
+          codec.compile = compileWithoutPreview;
+          listeners.push(() => { if (codec.compile === compileWithoutPreview) codec.compile = compile; });
           // Compile errors deliberately propagate: silently exporting broken references loses authored data.
           listen(Codecs[id], "compile", (event) => exportModel(kind, event));
           listen(
@@ -4115,12 +4437,12 @@
         "unselect_project",
         "close_project",
         "select_project",
-        "undo",
-        "redo",
-        "init_edit",
         "convert_format",
       ])
         listen(Blockbench, event, stopPreview);
+      for (const event of ["undo", "redo", "init_edit"]) listen(Blockbench, event, () => {
+        if (preview?.libIk) preview.restore(); else stopPreview();
+      });
       // Available for console diagnostics and repeatable real-host smoke tests; not persisted.
       window.KasugaModelComponents = {
         ...api,
