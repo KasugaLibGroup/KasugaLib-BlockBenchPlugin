@@ -410,17 +410,27 @@ test("multi-chain append unions roles and exact UUID bindings without stealing n
   assert.throws(() => core.appendIkChain(next, second.slice(0,7).map(describe), describe(second[7]), "arm"), /duplicate chain/);
 });
 
-test("delete-chain reclaims unreferenced targets, roles, bindings and Group role tags", () => {
+test("deleting a chain keeps its target and goal role while reclaiming its driven roles", () => {
   const f = fixture(), second = secondSkeleton(), h = host([...f.groups, ...second], {ik: f.ik});
   const next = core.appendIkChain(f.ik, second.slice(0,7).map(describe), describe(second[7]), "second");
   h.api.commitLibIk(next);
   h.api.commitLibIk(core.removeIkChain(next, "arm"));
   const captured = copy(h.api.capture().ik);
-  assert.deepEqual(captured.asset.roles, roles.map(r => r + "_2"));
+  assert.deepEqual(captured.asset.chains.map(c => c.id), ["second"]);
+  // The released chain's target and goal role are authored data, not garbage.
+  assert.deepEqual(captured.asset.targets.map(t => t.id), ["arm_goal", "second_goal"]);
+  assert.deepEqual(captured.asset.roles.slice().sort(),
+    [...roles.slice(0, 7).map(r => r + "_2"), "goal", "goal_2"].sort());
   assert.deepEqual(Object.keys(captured.role_bindings).sort(), captured.asset.roles.slice().sort());
-  assert.equal(captured.asset.targets.length, 1);
-  assert.ok(f.groups.every(g => g.kasuga_bone.ik_role === undefined));
+  assert.equal(captured.role_bindings.goal, f.groups[7].uuid);
+  assert.ok(f.groups.slice(0, 7).every(g => g.kasuga_bone.ik_role === undefined));
+  assert.equal(f.groups[7].kasuga_bone.ik_role, "goal");
   assert.ok(second.every(g => g.kasuga_bone.ik_role));
+  // The orphaned goal can be attached to the surviving chain.
+  const reattached = copy(captured);
+  reattached.asset.chains[0].target_id = "arm_goal";
+  core.hydrateIk(reattached, [...f.groups, ...second]);
+  assert.deepEqual(core.captureIk(reattached.asset, [...f.groups, ...second]), reattached);
   h.api.commitLibIk(core.removeIkChain(captured, "second"));
   assert.equal(h.project.kasuga_metadata.ik, undefined);
   assert.equal(h.api.capture().ik, undefined);
@@ -437,10 +447,13 @@ test("third chain survives removing the middle chain with an exact role union", 
   assert.equal(three.asset.chains.length,3);assert.equal(three.asset.roles.length,24);
   const removed=core.removeIkChain(three,"second");core.hydrateIk(removed,groups);
   assert.deepEqual(removed.asset.chains.map(c=>c.id),["arm","third"]);
-  assert.deepEqual(removed.asset.roles,[...roles,...roles.map(r=>r+"_3")]);
+  // The middle chain's goal survives as an unattached target.
+  assert.deepEqual(removed.asset.targets.map(t=>t.id),["arm_goal","second_goal","third_goal"]);
+  assert.deepEqual(removed.asset.roles,[...roles,"goal_2",...roles.map(r=>r+"_3")]);
   assert.deepEqual(Object.keys(removed.role_bindings).sort(),removed.asset.roles.slice().sort());
   assert.deepEqual(core.captureIk(removed.asset,groups),removed);
-  assert.ok(second.every(g=>g.kasuga_bone.ik_role===undefined));
+  assert.ok(second.slice(0,7).every(g=>g.kasuga_bone.ik_role===undefined));
+  assert.equal(second[7].kasuga_bone.ik_role,"goal_2");
 });
 
 test("shared goal bindings survive deletion and shared driven joints remain forbidden", () => {
@@ -572,6 +585,14 @@ test("IK panel menus list node entries and disable what the asset cannot do", ()
   assert.equal(referenced.disabled, true);
   assert.match(referenced.reason, /arm/);
   assert.equal(core.ikContextMenu("target", { bound: true }).find((item) => item.id === "delete").disabled, undefined);
+  assert.deepEqual(ids(core.ikContextMenu("target", { bound: true, chains: ["arm"] })),
+    ["rename", "select_goal", "attach", "delete"]);
+  const attachTwo = core.ikContextMenu("target", { bound: true, chains: ["arm", "second"] }).find((item) => item.id === "attach");
+  assert.equal(attachTwo.name, "设为链的目标");
+  assert.deepEqual(attachTwo.chains, ["arm", "second"]);
+  assert.equal(core.ikContextMenu("target", { bound: true, chains: ["arm"] }).find((item) => item.id === "attach").name,
+    "设为 arm 的目标");
+  assert.equal(core.ikContextMenu("target", { bound: true, chains: [] }).find((item) => item.id === "attach").disabled, true);
   assert.deepEqual(ids(core.ikContextMenu("solver")), []);
   const withChain = core.ikAddMenuItems({ chainId: "arm", hinges: 6 });
   assert.deepEqual(ids(withChain), ["chain", "target", "hinge"]);
@@ -641,25 +662,33 @@ test("chain length is authored data: 1 to 32 hinges validate, export and only ch
   assert.throws(() => core.validateIk(tooWide, wideFixture.bones), /1 to 32/);
 });
 
-test("adding an IK target repoints the chain, releases the old goal and deletes only orphans", () => {
+test("an IK target exists without a chain, exports, and can be attached later", () => {
   const f = fixture(), goal = { id: "40000000-0000-4000-8000-000000000001", name: "arm_goal" };
-  const next = core.appendIkTarget(f.ik, "arm", goal);
-  // The taken target id keeps the existing goal reachable; the new one is deduplicated.
-  assert.equal(next.asset.chains[0].target_id, "arm_goal_2");
-  assert.deepEqual(next.asset.targets.map((t) => [t.id, t.source_role]), [["arm_goal_2", "arm_goal"]]);
+  const next = core.appendIkTarget(f.ik, goal);
+  // No chain is hijacked: the existing target stays referenced.
+  assert.equal(next.asset.chains[0].target_id, "arm_goal");
+  assert.deepEqual(next.asset.targets.map((t) => [t.id, t.source_role]),
+    [["arm_goal", "goal"], ["arm_goal_2", "arm_goal"]]);
   assert.equal(next.role_bindings.arm_goal, goal.id);
-  assert.equal(next.asset.roles.includes("goal"), false);
-  assert.deepEqual(next.asset.roles, [...roles.slice(0, 7), "arm_goal"]);
   const groups = f.groups.map((g) => ({ ...g, kasuga_bone: { ...g.kasuga_bone } }));
-  groups[7].kasuga_bone = {};
   groups.push({ uuid: goal.id, name: goal.name, parent: null, origin: [0, 0, 0], children: [],
     kasuga_bone: { ik_role: "arm_goal" }, kasuga_components: {} });
+  // The unreferenced target is legal and round trips through the codec.
   assert.deepEqual(core.captureIk(next.asset, groups), next);
-  assert.throws(() => core.removeIkTarget(next, "arm_goal_2"), /still referenced by chain arm/);
-  assert.throws(() => core.appendIkTarget(next, "missing", goal), /missing chain/);
-  const orphan = copy(f.ik);
-  orphan.asset.roles.push("spare");
-  orphan.asset.targets.push({ ...copy(f.ik.asset.targets[0]), id: "spare", source_role: "spare" });
-  orphan.role_bindings.spare = "50000000-0000-4000-8000-000000000001";
-  assert.deepEqual(core.removeIkTarget(orphan, "spare"), f.ik);
+  const model = { elements: [] };
+  const data = { version: 1, bones: groups.map((g) => ({ ...g.kasuga_bone, id: g.uuid, name: g.name,
+    parent: g.parent?.uuid ?? null, pivot: g.origin.slice(), components: {} })), emitters: [], lights: [], bindings: [], ik: next };
+  core.attachExtension(model, data, "bbmodel");
+  const reread = core.readExtension(model, "bbmodel");
+  assert.deepEqual(reread.ik.asset.targets.map((t) => t.id), ["arm_goal", "arm_goal_2"]);
+  assert.deepEqual(core.validate({ ...data, ik: reread.ik }), { ...data, ik: reread.ik });
+  // Attaching swaps which target the chain points at; the old one stays.
+  const attached = copy(next);
+  attached.asset.chains[0].target_id = "arm_goal_2";
+  assert.deepEqual(core.captureIk(attached.asset, groups), attached);
+  assert.equal(attached.asset.targets.length, 2);
+  // Deleting the newly attached target is refused while a chain points at it.
+  assert.throws(() => core.removeIkTarget(attached, "arm_goal_2"), /still referenced by chain arm/);
+  // Explicit deletion of the unreferenced one returns the original asset.
+  assert.deepEqual(core.removeIkTarget(core.appendIkTarget(f.ik, goal), "arm_goal_2").asset.targets.map((t) => t.id), ["arm_goal"]);
 });

@@ -347,36 +347,27 @@
     a.chains = a.chains.filter(c => c.id !== id);
     // A lib asset requires at least one chain; deleting the last removes the asset.
     if (!a.chains.length) return undefined;
-    const targets = new Set(a.chains.map(c => c.target_id));
-    a.targets = a.targets.filter(t => targets.has(t.id));
-    const roles = new Set(a.chains.flatMap(c => [c.root, c.effector_role, ...c.links.map(j => j.role)]));
-    a.targets.forEach(t => roles.add(t.source_role));
-    a.roles = a.roles.filter(r => roles.has(r));
+    // Targets and goal roles survive; only the released chain roles are dropped.
+    const used = new Set(a.chains.flatMap(c => [c.root, c.effector_role, ...c.links.map(j => j.role)]));
+    a.targets.forEach(t => used.add(t.source_role));
+    a.roles = a.roles.filter(r => used.has(r));
     result.role_bindings = Object.fromEntries(a.roles.map(r => [r, result.role_bindings[r]]));
     return result;
   }
-  // Every target must be referenced by a chain, so a goal can only be added by
-  // pointing a chain at it. The released goal Group stays in the outliner.
-  function appendIkTarget(ik, chainId, goal) {
-    identifier(chainId, "ik.asset.chains.id");
+  // A goal may be authored before any chain points at it: the format only
+  // requires that chain targets exist, not that every target is used.
+  function appendIkTarget(ik, goal) {
     if (!goal?.id) throw Error("ik.target.source_role: missing goal UUID");
     identifier(goal.name, "ik.target.name");
-    const result = clone(ik), a = result.asset, chain = a.chains.find(c => c.id === chainId);
-    if (!chain) throw Error("ik.asset.chains.id: missing chain " + chainId);
-    const role = uniqueIkName(goal.name, new Set(a.roles)),
-      id = uniqueIkName(goal.name, new Set(a.targets.map(t => t.id))), released = chain.target_id;
-    chain.target_id = id;
+    const result = clone(ik), a = result.asset,
+      role = uniqueIkName(goal.name, new Set(a.roles)),
+      id = uniqueIkName(goal.name, new Set(a.targets.map(t => t.id)));
     result.role_bindings[role] = goal.id;
     a.roles.push(role);
     a.targets.push({
       id, mode: "POSE", source_kind: "BONE", source_role: role, source_offset: identityPose(),
       mask: Object.fromEntries(IK_MASK.map(key => [key, true])), weights: { position: 1, orientation: 1 },
     });
-    if (!a.chains.some(c => c.target_id === released)) a.targets = a.targets.filter(t => t.id !== released);
-    const used = new Set(a.chains.flatMap(c => [c.root, c.effector_role, ...c.links.map(j => j.role)]));
-    a.targets.forEach(t => used.add(t.source_role));
-    a.roles = a.roles.filter(r => used.has(r));
-    result.role_bindings = Object.fromEntries(a.roles.map(r => [r, result.role_bindings[r]]));
     return result;
   }
   function removeIkTarget(ik, id) {
@@ -408,7 +399,7 @@
             ...(context.baseBound ? {} : missing(context.baseRole)) },
           { id: "add_hinge", name: "添加 HINGE（链尾）", icon: "add_link", description: IK_HINGE_ADD, ...full },
           { id: "add_target", name: "添加目标", icon: "flag",
-            description: "新建一个独立空 Group 目标，并把这条链的 target_id 指向它" },
+            description: "新建独立空 Group 目标并把这条链的 target_id 指向它；原目标保留为未挂接目标" },
           "_",
           { id: "delete", name: "删除链", icon: "delete" },
         ];
@@ -437,6 +428,10 @@
           { id: "select_goal", name: "在大纲选择 goal Group", icon: "account_tree",
             ...(context.bound ? {} : missing(context.role)) },
           "_",
+          { id: "attach", name: (context.chains?.length === 1 ? `设为 ${context.chains[0]} 的目标` : "设为链的目标"),
+            icon: "link", description: "把某条链的 target_id 指向这个目标；原目标不受影响",
+            chains: context.chains ?? [],
+            ...((context.chains?.length ?? 0) ? {} : { disabled: true, reason: "没有可挂接的链" }) },
           { id: "delete", name: "删除目标", icon: "delete",
             ...(context.referencedBy
               ? { disabled: true, reason: `仍被链 ${context.referencedBy} 的 target_id 引用` }
@@ -453,7 +448,8 @@
       { id: "chain", name: "添加 IK 链", icon: "link",
         description: "选择 base、tip 与目标，创建一条 HINGE 链" },
       { id: "target", name: "添加 IK 目标", icon: "flag",
-        description: "为当前链新建独立空 Group 目标，并把 target_id 指向它", ...noChain },
+        description: "新建独立空 Group 目标，不挂到任何链上；之后在目标行右键把它设为某条链的目标",
+        ...(context.chainId ? {} : { disabled: true, reason: "先添加一条 IK 链" }) },
       { id: "hinge", name: "添加 HINGE", icon: "add_link",
         description: IK_HINGE_ADD, ...full },
     ];
@@ -506,7 +502,7 @@
       if (!a.roles.includes(role)) throw Error(`${path}: unknown role ${role}`);
       return byId.get(bindings[role]);
     };
-    const targets = new Map(), usedRoles = new Set(), driven = new Set(), chainIds = new Set();
+    const targets = new Map(), driven = new Set(), chainIds = new Set();
     for (const t of a.targets) {
       const path = `${p}.targets.${t?.id || "?"}`;
       objectFields(t, ["id", "mode", "source_kind", "source_role", "source_offset", "mask", "weights"], path);
@@ -514,7 +510,7 @@
       if (targets.has(t.id)) throw Error(`${path}.id: duplicate target`);
       targets.set(t.id, t);
       if (t.mode !== "POSE" || t.source_kind !== "BONE") throw Error(`${path}: only POSE / BONE supported`);
-      const goal = roleBone(t.source_role, `${path}.source_role`); usedRoles.add(t.source_role);
+      const goal = roleBone(t.source_role, `${path}.source_role`);
       if (goal.parent != null) throw Error(`${path}.source_role: goal must be an independent root Group`);
       if (bones.some(b => b.parent === goal.id)) throw Error(`${path}.source_role: goal Group must be empty`);
       validatePose(t.source_offset, `${path}.source_offset`);
@@ -527,7 +523,6 @@
       for (const [keys, key] of [[IK_MASK.slice(0, 3), "position"], [IK_MASK.slice(3), "orientation"]])
         if (keys.some(k => t.mask[k]) && t.weights[key] <= 0) throw Error(`${path}.weights.${key}: active channels require positive weight`);
     }
-    const usedTargets = new Set();
     for (const c of a.chains) {
       const path = `${p}.chains.${c?.id || "?"}`;
       objectFields(c, ["id", "root", "effector_role", "target_id", "links", "effector_offset", "failure_policy", "pose_policy", "solver"], path);
@@ -541,14 +536,13 @@
       const root = roleBone(c.root, `${path}.root`), tip = roleBone(c.effector_role, `${path}.effector_role`);
       const collected = collectIkChain(bones, root.id, tip.id, path);
       if (collected.length !== c.links.length) throw Error(`${path}.links: chain must be contiguous base to tip`);
-      usedRoles.add(c.effector_role);
       for (const [i, joint] of c.links.entries()) {
         const field = `${path}.links[${i}] (${joint?.role || "?"})`;
         objectFields(joint, ["role", "type", "reference", "frame_orientation", "axis", "reference_direction", "min", "max"], field);
         const bone = roleBone(joint.role, `${field}.role`);
         if (bone.id !== collected[i].id) throw Error(`${field}.role: chain must follow contiguous base to tip order`);
         if (driven.has(joint.role)) throw Error(`${field}.role: driven role shared across chains`);
-        driven.add(joint.role); usedRoles.add(joint.role);
+        driven.add(joint.role);
         if (joint.type !== "HINGE") throw Error(`${field}.type: only HINGE supported`);
         if (joint.reference !== "BIND") throw Error(`${field}.reference: only BIND supported`);
         unitVector(joint.frame_orientation, `${field}.frame_orientation`, 4);
@@ -558,7 +552,6 @@
         if (joint.min > joint.max) throw Error(`${field}.min/max: min must be <= max`);
       }
       if (!targets.has(c.target_id)) throw Error(`${path}.target_id: missing target ${c.target_id}`);
-      usedTargets.add(c.target_id);
       const goalRole = targets.get(c.target_id).source_role;
       if (c.links.some(l => l.role === goalRole) || c.effector_role === goalRole) throw Error(`${path}.target_id: goal cannot belong to driven chain`);
       validatePose(c.effector_offset, `${path}.effector_offset`);
@@ -577,11 +570,10 @@
       s.variable_scales.forEach((v, i) => finite(v, `${sp}.variable_scales[${i}]`, Number.MIN_VALUE, 1e30));
       if (!["current", "bind", "previous"].includes(s.seed_strategy)) throw Error(`${sp}.seed_strategy: current / bind / previous required`);
     }
-    for (const t of a.targets) {
-      if (!usedTargets.has(t.id)) throw Error(`${p}.targets.${t.id}: unused target`);
+    // The game side only requires that every chain target exists, so targets and
+    // roles may stay unreferenced: an unattached goal is authored, not an error.
+    for (const t of a.targets)
       if (driven.has(t.source_role)) throw Error(`${p}.targets.${t.id}.source_role: goal belongs to a driven chain`);
-    }
-    for (const role of a.roles) if (!usedRoles.has(role)) throw Error(`${p}.roles.${role}: unused role`);
     return ik;
   }
   function ikBonesFromGroups(groups) {
@@ -2281,13 +2273,16 @@
           Canvas.updateAll();
         },
         addTarget(chainId) {
-          const next = result(), chain = next.asset.chains.find((c) => c.id === chainId);
-          if (!chain) throw Error("ik.asset.chains.id: missing chain " + chainId);
-          const tip = groupList().find((g) => g.uuid === next.role_bindings[chain.effector_role]),
-            name = uniqueIkName(chain.id + "_goal", new Set(groupList().map((g) => g.name))),
+          const next = result(),
+            chain = chainId ? next.asset.chains.find((c) => c.id === chainId) : undefined;
+          if (chainId && !chain) throw Error("ik.asset.chains.id: missing chain " + chainId);
+          const tip = chain ? groupList().find((g) => g.uuid === next.role_bindings[chain.effector_role]) : undefined,
+            name = uniqueIkName((chain?.id ?? "target") + "_goal", new Set(groupList().map((g) => g.name))),
             goal = { id: guid(), name },
-            asset = appendIkTarget(next, chainId, goal),
-            roleById = new Map(Object.entries(asset.role_bindings).map(([role, uuid]) => [uuid, role]));
+            updated = appendIkTarget(next, goal),
+            roleById = new Map(Object.entries(updated.role_bindings).map(([role, uuid]) => [uuid, role]));
+          // A chain-scoped add also points that chain at the new goal.
+          if (chain) chain.target_id = roleById.get(goal.id);
           // Validate the prospective hierarchy before opening an Undo edit.
           const candidate = clone(capture(false));
           candidate.bones.push({ id: goal.id, name, parent: null, pivot: tip?.origin?.slice() ?? [0, 0, 0], components: {} });
@@ -2295,7 +2290,7 @@
             delete b.ik_role;
             if (roleById.has(b.id)) b.ik_role = roleById.get(b.id);
           });
-          candidate.ik = asset;
+          candidate.ik = updated;
           validate(candidate);
           stopPreview();
           const undoGroups = groupList().slice();
@@ -2306,12 +2301,20 @@
             delete g.kasuga_bone.ik_role;
             if (roleById.has(g.uuid)) g.kasuga_bone.ik_role = roleById.get(g.uuid);
           });
-          Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(asset) };
+          Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(updated) };
           delete Project.kasuga_ik_hydration_error;
-          Undo.finishEdit("添加 IK 目标");
+          Undo.finishEdit(chain ? "添加 IK 目标并挂到链" : "添加 IK 目标");
           Project.saved = false;
           refreshConfig(true);
           Canvas.updateAll();
+        },
+        attachTarget(chainId, targetId) {
+          const next = result(), chain = next.asset.chains.find((c) => c.id === chainId);
+          if (!chain) throw Error("ik.asset.chains.id: missing chain " + chainId);
+          if (!next.asset.targets.some((t) => t.id === targetId)) throw Error("ik.asset.targets.id: missing target " + targetId);
+          if (chain.target_id === targetId) return;
+          chain.target_id = targetId;
+          commitLibIk(next);
         },
       },
       mounted() {
@@ -2437,18 +2440,29 @@
         // Native Menu entries: icon, name and the host tooltip from description.
         // The host menu has no disabled state, so an unavailable entry keeps its
         // name, swaps to the block icon, explains itself and does nothing on click.
+        // A target that no chain points at is still authorable, so the attach
+        // entry becomes a submenu (one child per chain) when several exist.
         const menuItems = (kind, handlers, context = {}) =>
-          ikContextMenu(kind, context).map((spec) =>
-            spec === "_"
-              ? "_"
-              : {
-                  name: spec.name,
-                  icon: spec.disabled ? "block" : spec.icon,
-                  description: spec.disabled ? spec.reason : spec.description,
-                  keybind: spec.keybind,
-                  click: spec.disabled ? () => {} : handlers?.[spec.id],
-                },
-          );
+          ikContextMenu(kind, context).map((spec) => {
+            if (spec === "_") return "_";
+            const item = {
+              name: spec.name,
+              icon: spec.disabled ? "block" : spec.icon,
+              description: spec.disabled ? spec.reason : spec.description,
+              keybind: spec.keybind,
+            };
+            if (spec.disabled) item.click = () => {};
+            else if (spec.id === "attach" && (spec.chains?.length ?? 1) > 1)
+              item.children = spec.chains.map((id) => ({
+                name: id,
+                icon: "link",
+                click: () => handlers?.attach(id),
+              }));
+            else if (spec.id === "attach")
+              item.click = () => handlers?.attach(spec.chains?.[0]);
+            else item.click = () => handlers?.[spec.id]?.(spec.chain);
+            return item;
+          });
         const openMenu = (event, kind, handlers, context) =>
           new Menu(menuItems(kind, handlers, context)).open(event);
         const roleFields = (role) => [
@@ -2474,6 +2488,69 @@
           branch(key, label, symbol, [
             h("fieldset", [h("legend", label), ...roleFields(role), ...fields]),
           ]);
+        const targetRow = (key, t) => {
+          const target = roleBranch(
+            key,
+            "目标 " + t.id + " · " + IK_MASK.filter((k) => t.mask[k]).join(" / "),
+            t.source_role,
+            "flag",
+            [
+              field("目标 id", t.id, (value) => {
+                a.chains.forEach((chain) => {
+                  if (chain.target_id === t.id) chain.target_id = value;
+                });
+                t.id = value;
+              }),
+              ...IK_MASK.map((k) =>
+                field("mask." + k, t.mask[k], (value) => {
+                  t.mask[k] = value;
+                }),
+              ),
+              field("position weight", t.weights.position, (value) => {
+                t.weights.position = value;
+              }),
+              field("orientation weight", t.weights.orientation, (value) => {
+                t.weights.orientation = value;
+              }),
+              vectorField(
+                "source offset 位置",
+                t.source_offset.position,
+                (value) => {
+                  t.source_offset.position = value;
+                },
+                1,
+                "px",
+              ),
+              rotationField(
+                "source offset 旋转",
+                t.source_offset.orientation,
+                (value) => {
+                  t.source_offset.orientation = value;
+                },
+                "°（XYZ）",
+              ),
+            ],
+          );
+          const referencedBy = a.chains.find((chain) => chain.target_id === t.id)?.id;
+          target.showContextMenu = (event) =>
+            openMenu(
+              event,
+              "target",
+              {
+                rename: () => this.renameTargetId(t),
+                select_goal: () => this.act(() => this.selectRole(t.source_role)),
+                attach: (chainId) => this.act(() => this.attachTarget(chainId, t.id)),
+                delete: () => this.act(() => this.deleteTarget(t.id)),
+              },
+              {
+                role: t.source_role,
+                bound: !!groupList().find((g) => g.uuid === draft.role_bindings[t.source_role]),
+                referencedBy,
+                chains: a.chains.map((chain) => chain.id),
+              },
+            );
+          return target;
+        };
         const rows = (a?.chains || []).map((c) => {
           const key = [...chainKeys].find(([, value]) => value === c)[0],
             t = a.targets.find((target) => target.id === c.target_id);
@@ -2687,70 +2764,7 @@
               ),
             ]),
           );
-          if (t) {
-            const target = roleBranch(
-              key + ":target",
-              "目标 " +
-                t.id +
-                " · " +
-                IK_MASK.filter((k) => t.mask[k]).join(" / "),
-              t.source_role,
-              "flag",
-              [
-                field("目标 id", t.id, (value) => {
-                  a.chains.forEach((chain) => {
-                    if (chain.target_id === t.id) chain.target_id = value;
-                  });
-                  t.id = value;
-                }),
-                ...IK_MASK.map((k) =>
-                  field("mask." + k, t.mask[k], (value) => {
-                    t.mask[k] = value;
-                  }),
-                ),
-                field("position weight", t.weights.position, (value) => {
-                  t.weights.position = value;
-                }),
-                field("orientation weight", t.weights.orientation, (value) => {
-                  t.weights.orientation = value;
-                }),
-                vectorField(
-                  "source offset 位置",
-                  t.source_offset.position,
-                  (value) => {
-                    t.source_offset.position = value;
-                  },
-                  1,
-                  "px",
-                ),
-                rotationField(
-                  "source offset 旋转",
-                  t.source_offset.orientation,
-                  (value) => {
-                    t.source_offset.orientation = value;
-                  },
-                  "°（XYZ）",
-                ),
-              ],
-            );
-            const referencedBy = a.chains.find((chain) => chain.target_id === t.id)?.id;
-            target.showContextMenu = (event) =>
-              openMenu(
-                event,
-                "target",
-                {
-                  rename: () => this.renameTargetId(t),
-                  select_goal: () => this.act(() => this.selectRole(t.source_role)),
-                  delete: () => this.act(() => this.deleteTarget(t.id)),
-                },
-                {
-                  role: t.source_role,
-                  bound: !!groupList().find((g) => g.uuid === draft.role_bindings[t.source_role]),
-                  referencedBy,
-                },
-              );
-            children.push(target);
-          }
+          if (t) children.push(targetRow(key + ":target", t));
           const node = treeNode(key, c.id, "chain", children, state.open);
           node.chainId = c.id;
           node.chainIcon = chainIcon;
@@ -2804,6 +2818,35 @@
             },
           });
         });
+        // Goals that no chain points at stay authorable and visible.
+        const orphans = (a?.targets || []).filter(
+          (t) => !a.chains.some((chain) => chain.target_id === t.id),
+        );
+        if (orphans.length) {
+          // Open the group when it first appears or gains/loses a row; a manual
+          // collapse then sticks until the target count changes again.
+          if (state.unattachedCount !== orphans.length) {
+            state.rows.add("unattached");
+            state.unattachedCount = orphans.length;
+          }
+          const orphanNode = treeNode(
+            "unattached",
+            "未挂接的目标",
+            "link_off",
+            orphans.map((t) => targetRow("orphan:" + t.id, t)),
+            state.rows,
+          );
+          rows.push(
+            h(TreeItem, {
+              key: "unattached",
+              props: {
+                node: orphanNode,
+                depth: 0,
+                options: { update_conditions: 1, width: configPanel?.width || 350 },
+              },
+            }),
+          );
+        }
         const list = h(
           "ul",
           {
@@ -2887,9 +2930,8 @@
     libIkAddState.handlers = {
       chain: () => libIkVue.act(() => createLibIk(draft ? result() : undefined)),
       target: () => libIkVue.act(() => {
-        const chainId = selectedChain?.id;
-        if (!chainId) throw Error("先添加一条 IK 链");
-        libIkVue.addTarget(chainId);
+        if (!draft) throw Error("先添加一条 IK 链");
+        libIkVue.addTarget();
       }),
       hinge: () => libIkVue.act(() => {
         if (!selectedChain) throw Error("先添加一条 IK 链");
