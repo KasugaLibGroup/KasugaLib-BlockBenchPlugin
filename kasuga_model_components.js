@@ -1430,34 +1430,17 @@
     panel.addToolbar(toolbar, id + "_anchor");
     anchor.remove();
     toolbar.update(true);
-    const content = toolbar.node.querySelector(".content");
-    const fit = () => {
-      if (!content.clientWidth) return;
-      const style = getComputedStyle(sliders[0].node),
-        gap = parseFloat(getComputedStyle(content).columnGap) || 0;
-      const margin =
-        (parseFloat(style.marginLeft) || 0) +
-        (parseFloat(style.marginRight) || 0);
-      const width = (content.clientWidth - 3 * margin - 2 * gap) / 3;
-      sliders.forEach((slider) => slider.setWidth(width));
-    };
-    const observer =
-      typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(fit);
-    observer?.observe(content);
-    fit();
     let disposed = false;
     const resource = {
       toolbar,
       sliders,
       update() {
         sliders.forEach((slider) => slider.update());
-        fit();
       },
       dispose() {
         if (disposed) return;
         disposed = true;
         transaction.cancel();
-        observer?.disconnect();
         sliders.forEach((slider) => {
           toolbar.remove(slider, false);
           slider.delete();
