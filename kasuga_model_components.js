@@ -316,6 +316,94 @@
     result.role_bindings = Object.fromEntries(a.roles.map(r => [r, result.role_bindings[r]]));
     return result;
   }
+  // Every target must be referenced by a chain, so a goal can only be added by
+  // pointing a chain at it. The released goal Group stays in the outliner.
+  function appendIkTarget(ik, chainId, goal) {
+    identifier(chainId, "ik.asset.chains.id");
+    if (!goal?.id) throw Error("ik.target.source_role: missing goal UUID");
+    identifier(goal.name, "ik.target.name");
+    const result = clone(ik), a = result.asset, chain = a.chains.find(c => c.id === chainId);
+    if (!chain) throw Error("ik.asset.chains.id: missing chain " + chainId);
+    const role = uniqueIkName(goal.name, new Set(a.roles)),
+      id = uniqueIkName(goal.name, new Set(a.targets.map(t => t.id))), released = chain.target_id;
+    chain.target_id = id;
+    result.role_bindings[role] = goal.id;
+    a.roles.push(role);
+    a.targets.push({
+      id, mode: "POSE", source_kind: "BONE", source_role: role, source_offset: identityPose(),
+      mask: Object.fromEntries(IK_MASK.map(key => [key, true])), weights: { position: 1, orientation: 1 },
+    });
+    if (!a.chains.some(c => c.target_id === released)) a.targets = a.targets.filter(t => t.id !== released);
+    const used = new Set(a.chains.flatMap(c => [c.root, c.effector_role, ...c.links.map(j => j.role)]));
+    a.targets.forEach(t => used.add(t.source_role));
+    a.roles = a.roles.filter(r => used.has(r));
+    result.role_bindings = Object.fromEntries(a.roles.map(r => [r, result.role_bindings[r]]));
+    return result;
+  }
+  function removeIkTarget(ik, id) {
+    identifier(id, "ik.asset.targets.id");
+    const result = clone(ik), a = result.asset, target = a.targets.find(t => t.id === id);
+    if (!target) throw Error("ik.asset.targets.id: missing target " + id);
+    const chain = a.chains.find(c => c.target_id === id);
+    if (chain) throw Error(`ik.asset.targets.${id}: still referenced by chain ${chain.id}`);
+    a.targets = a.targets.filter(t => t.id !== id);
+    const used = new Set(a.chains.flatMap(c => [c.root, c.effector_role, ...c.links.map(j => j.role)]));
+    a.targets.forEach(t => used.add(t.source_role));
+    a.roles = a.roles.filter(r => used.has(r));
+    result.role_bindings = Object.fromEntries(a.roles.map(r => [r, result.role_bindings[r]]));
+    return result;
+  }
+  // Panel menu structures stay pure so condition and disable rules are testable.
+  // A disabled entry carries the reason that the host menu shows as its tooltip.
+  function ikContextMenu(kind, context = {}) {
+    const missing = (role) => ({ disabled: true, reason: `role ${role} 没有绑定 Group` });
+    switch (kind) {
+      case "chain":
+        return [
+          { id: "rename", name: "重命名链", icon: "edit", keybind: "F2" },
+          { id: "select_base", name: "在大纲选择 base", icon: "account_tree",
+            ...(context.baseBound ? {} : missing(context.baseRole)) },
+          { id: "add_target", name: "添加目标", icon: "flag",
+            description: "新建一个独立空 Group 目标，并把这条链的 target_id 指向它" },
+          "_",
+          { id: "delete", name: "删除链", icon: "delete" },
+        ];
+      case "joint":
+        return [
+          { id: "rename", name: "重命名 role", icon: "edit" },
+          { id: "select_group", name: "在大纲选择该 Group", icon: "account_tree",
+            ...(context.bound ? {} : missing(context.role)) },
+          { id: "copy_role", name: "复制 role 名", icon: "content_copy" },
+        ];
+      case "tip":
+        return [
+          { id: "rename", name: "重命名 role", icon: "edit" },
+          { id: "select_group", name: "在大纲选择该 Group", icon: "account_tree",
+            ...(context.bound ? {} : missing(context.role)) },
+        ];
+      case "target":
+        return [
+          { id: "rename", name: "重命名目标 id", icon: "edit" },
+          { id: "select_goal", name: "在大纲选择 goal Group", icon: "account_tree",
+            ...(context.bound ? {} : missing(context.role)) },
+          "_",
+          { id: "delete", name: "删除目标", icon: "delete",
+            ...(context.referencedBy
+              ? { disabled: true, reason: `仍被链 ${context.referencedBy} 的 target_id 引用` }
+              : {}) },
+        ];
+    }
+    return [];
+  }
+  function ikAddMenuItems(context = {}) {
+    const disabled = context.chainId ? {} : { disabled: true, reason: "先添加一条 IK 链" };
+    return [
+      { id: "chain", name: "添加 IK 链", icon: "link",
+        description: "选择 base、tip 与目标，创建一条六关节链" },
+      { id: "target", name: "添加 IK 目标", icon: "flag",
+        description: "为当前链新建独立空 Group 目标，并把 target_id 指向它", ...disabled },
+    ];
+  }
   function roleBindings(bones, roles) {
     if (!Array.isArray(roles)) throw Error("ik.asset.roles: array required");
     const required = new Set(), entries = [], seen = new Set();
@@ -1051,7 +1139,8 @@
     attachExtension,
     boneHandleProfile,
     lightTint,
-    createIkAsset, appendIkChain, removeIkChain, collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
+    createIkAsset, appendIkChain, removeIkChain, appendIkTarget, removeIkTarget, ikContextMenu, ikAddMenuItems,
+    collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
     IK_PIXELS_PER_BLOCK, projectHingeAngle, hingeLocalRotation, extractHingeAngle, createDlsRuntime,
   };
@@ -1675,12 +1764,18 @@
     props: {
       value: Array,
       label: String,
+      title: String,
       step: Number,
       transaction: Object,
       panel: Object,
     },
     render(h) {
-      return h("div", { attrs: { "data-coordinate-label": this.label } });
+      return h("div", {
+        attrs: {
+          "data-coordinate-label": this.label,
+          ...(this.title ? { title: this.title } : {}),
+        },
+      });
     },
     mounted() {
       this.coordinateValues = this.value.slice();
@@ -1704,9 +1799,78 @@
     },
   };
   let libIkVue;
+  // One native toolbar per plugin instance: a new Action or Toolbar on every panel
+  // render would grow BarItems and Toolbars across plugin reloads.
+  let libIkBar;
+  // BarItem descriptions resolve through tl() with an empty default, so the host
+  // tooltip text must be registered instead of passed as a literal.
+  const IK_BAR_STRINGS = {
+    "kasuga_ik_add.desc": "从元素类型列表中添加 IK 链或 IK 目标",
+  };
+  const libIkAddState = { handlers: null, chainId: undefined };
+  function ikAddStructure() {
+    return ikAddMenuItems({ chainId: libIkAddState.chainId }).map((spec) => ({
+      name: spec.name,
+      icon: spec.icon,
+      description: spec.disabled ? spec.reason : spec.description,
+      condition: () => !spec.disabled,
+      click: () => libIkAddState.handlers?.[spec.id === "chain" ? "addChain" : "addTarget"]?.(),
+    }));
+  }
+  function createLibIkBar() {
+    Language?.addTranslations?.("en", IK_BAR_STRINGS);
+    // Same first-available-item rule as the outliner's add_element action.
+    const action = new Action("kasuga_ik_add", {
+      name: "添加",
+      icon: "add_2",
+      description: "kasuga_ik_add.desc",
+      side_menu: new Menu(ikAddStructure),
+      click() {
+        for (const item of ikAddStructure()) {
+          if (!Condition(item.condition)) continue;
+          return item.click();
+        }
+      },
+    });
+    const toolbar = new Toolbar({ id: "kasuga_ik_add", children: [action] });
+    return { action, toolbar };
+  }
+  function disposeLibIkBar() {
+    const bar = libIkBar;
+    libIkBar = null;
+    if (!bar) return;
+    bar.action.delete();
+    bar.toolbar.node?.remove();
+    bar.toolbar.label_node?.remove();
+    if (Toolbars[bar.toolbar.id] === bar.toolbar) delete Toolbars[bar.toolbar.id];
+    if (typeof BARS !== "undefined") delete BARS.stored[bar.toolbar.id];
+    if (typeof Language !== "undefined")
+      for (const [key, value] of Object.entries(IK_BAR_STRINGS))
+        if (Language.data[key] === value) delete Language.data[key];
+    const index = configPanel ? configPanel.toolbars.indexOf(bar.toolbar) : -1;
+    if (index >= 0) configPanel.toolbars.splice(index, 1);
+  }
+  // Panel.addToolbar positions a toolbar after an anchor node, keeping it inside
+  // this panel section instead of the panel's own subtree.
+  function mountLibIkBar(host) {
+    const placeholder = host?.querySelector?.(".kasuga-ik-toolbar");
+    if (!placeholder || !configPanel) return;
+    const bar = (libIkBar ||= createLibIkBar()),
+      anchorId = bar.toolbar.id + "_anchor",
+      anchor = element("div", { className: "toolbar" });
+    anchor.setAttribute("toolbar_id", anchorId);
+    placeholder.append(anchor);
+    if (configPanel.toolbars.includes(bar.toolbar)) {
+      if (bar.toolbar.label_node) anchor.after(bar.toolbar.label_node);
+      anchor.after(bar.toolbar.node);
+      anchor.remove();
+    } else configPanel.addToolbar(bar.toolbar, anchorId);
+    bar.toolbar.update(true);
+  }
   function destroyLibIkUI() {
     libIkVue?.$destroy();
     libIkVue = null;
+    libIkAddState.handlers = null;
   }
   // Transplant only the native outliner rules scoped to #cubes_list.
   // All row/icon/name/hover/selection styles are global Blockbench classes.
@@ -1778,7 +1942,8 @@
             (v) => v.componentOptions?.tag === "dynamic-icon",
           );
           header.children.splice(iconIndex, 1, node.chainIcon);
-          header.children.push(node.secondary);
+          if (node.statusIcon)
+            header.children.splice(iconIndex + 1, 0, node.statusIcon);
           const input = header.children.find((v) => v.tag === "input");
           input.data.attrs.disabled = false;
           input.data.attrs["aria-label"] = "链 id";
@@ -1898,7 +2063,7 @@
       applyDraft(true);
     }, {preservePreview: true, onError: liveError});
     libIkVue = new Vue({
-      data: () => ({ draft, revision: 0, status: preview?.validationError || "", previewActive: !!preview?.libIk }),
+      data: () => ({ draft, revision: 0, status: preview?.validationError || "", solveStatus: {}, previewActive: !!preview?.libIk }),
       methods: {
         changed(fn) {
           fn();
@@ -1926,6 +2091,99 @@
             input.id = input.name = node.dataset.inputId;
             input.setAttribute("aria-label", node.dataset.inputLabel);
           });
+        },
+        selectRole(role) {
+          const group = groupList().find((g) => g.uuid === draft?.role_bindings[role]);
+          if (!group) throw Error("ik.role_bindings." + role + ": missing UUID");
+          Modes.options.edit.select();
+          group.select();
+        },
+        focusChainName(node) {
+          const input = document.getElementById?.(node?.uuid)?.querySelector("input");
+          input?.focus();
+          input?.select?.();
+        },
+        renameRole(role) {
+          const previous = renamed.get(role) ?? role;
+          new Dialog("kasuga_ik_rename_role", {
+            title: "重命名 role",
+            form: {
+              role: {
+                label: "role",
+                type: "text",
+                value: previous,
+                description: "资产内的 role 名；骨骼 Group 名称保持不变。",
+              },
+            },
+            onConfirm: (values) => this.act(() => this.changed(() => renamed.set(role, values.role))),
+          }).show();
+        },
+        renameTargetId(target) {
+          new Dialog("kasuga_ik_rename_target", {
+            title: "重命名目标 id",
+            form: {
+              id: {
+                label: "目标 id",
+                type: "text",
+                value: target.id,
+                description: "引用这条目标的链的 target_id 会同步改为新 id。",
+              },
+            },
+            onConfirm: (values) => this.act(() => this.changed(() => {
+              a.chains.forEach((chain) => {
+                if (chain.target_id === target.id) chain.target_id = values.id;
+              });
+              target.id = values.id;
+            })),
+          }).show();
+        },
+        copyRole(role) {
+          const text = renamed.get(role) ?? role,
+            clipboard = typeof navigator !== "undefined" ? navigator.clipboard : null;
+          if (!clipboard?.writeText) throw Error("剪贴板不可用");
+          clipboard.writeText(text).then(
+            () => Blockbench.showQuickMessage?.("已复制 " + text),
+            (error) => { this.status = error.message; },
+          );
+        },
+        deleteChain(id) {
+          commitLibIk(removeIkChain(result(), id));
+        },
+        deleteTarget(id) {
+          commitLibIk(removeIkTarget(result(), id));
+        },
+        addTarget(chainId) {
+          const next = result(), chain = next.asset.chains.find((c) => c.id === chainId);
+          if (!chain) throw Error("ik.asset.chains.id: missing chain " + chainId);
+          const tip = groupList().find((g) => g.uuid === next.role_bindings[chain.effector_role]),
+            name = uniqueIkName(chain.id + "_goal", new Set(groupList().map((g) => g.name))),
+            goal = { id: guid(), name },
+            asset = appendIkTarget(next, chainId, goal),
+            roleById = new Map(Object.entries(asset.role_bindings).map(([role, uuid]) => [uuid, role]));
+          // Validate the prospective hierarchy before opening an Undo edit.
+          const candidate = clone(capture(false));
+          candidate.bones.push({ id: goal.id, name, parent: null, pivot: tip?.origin?.slice() ?? [0, 0, 0], components: {} });
+          candidate.bones.forEach((b) => {
+            delete b.ik_role;
+            if (roleById.has(b.id)) b.ik_role = roleById.get(b.id);
+          });
+          candidate.ik = asset;
+          validate(candidate);
+          stopPreview();
+          const undoGroups = groupList().slice();
+          Undo.initEdit({ groups: undoGroups, outliner: true, kasuga_metadata: true });
+          undoGroups.push(new Group({ name, origin: candidate.bones.find((b) => b.id === goal.id).pivot }, goal.id).init());
+          groupList().forEach((g) => {
+            g.kasuga_bone = { ...g.kasuga_bone };
+            delete g.kasuga_bone.ik_role;
+            if (roleById.has(g.uuid)) g.kasuga_bone.ik_role = roleById.get(g.uuid);
+          });
+          Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(asset) };
+          delete Project.kasuga_ik_hydration_error;
+          Undo.finishEdit("添加 IK 目标");
+          Project.saved = false;
+          refreshConfig(true);
+          Canvas.updateAll();
         },
       },
       mounted() {
@@ -1956,11 +2214,14 @@
             on: { input: change(fn) },
           });
         };
-        const field = (label, value, fn, options) => {
+        const field = (label, value, fn, options, title) => {
           const id = "kasuga-ik-field-" + ++ikInputSerial;
           const labelNode = h(
             "label",
-            { class: "kasuga-label", attrs: { for: id } },
+            {
+              class: "kasuga-label",
+              attrs: { for: id, ...(title ? { title } : {}) },
+            },
             label,
           );
           let input;
@@ -1999,13 +2260,17 @@
             typeof value === "boolean" ? [input, labelNode] : [labelNode, input],
           );
         };
-        const vectorField = (label, values, fn, step = 1) => h(CoordinateToolbarComponent, {
-          props: {label, value: values, step, transaction: coordinateEdit, panel: configPanel},
+        const vectorField = (label, values, fn, step = 1, title) => h(CoordinateToolbarComponent, {
+          props: {label, value: values, step, title, transaction: coordinateEdit, panel: configPanel},
           on: {input: change(fn)},
         });
-        const rotationField = (label, q, fn) =>
-          vectorField(label, degreesFromQuaternion(q), (degrees) =>
-            fn(quaternionFromDegrees(degrees)),
+        const rotationField = (label, q, fn, title) =>
+          vectorField(
+            label,
+            degreesFromQuaternion(q),
+            (degrees) => fn(quaternionFromDegrees(degrees)),
+            1,
+            title,
           );
         const treeNode = (key, label, symbol, children, set) => ({
           uuid: "kasuga-ik-" + key,
@@ -2041,49 +2306,49 @@
             [{ uuid: "kasuga-fields-" + key, fields }],
             state.rows,
           );
+        // Native Menu entries: icon, name and the host tooltip from description.
+        // The host menu has no disabled state, so an unavailable entry keeps its
+        // name, swaps to the block icon, explains itself and does nothing on click.
+        const menuItems = (kind, handlers, context = {}) =>
+          ikContextMenu(kind, context).map((spec) =>
+            spec === "_"
+              ? "_"
+              : {
+                  name: spec.name,
+                  icon: spec.disabled ? "block" : spec.icon,
+                  description: spec.disabled ? spec.reason : spec.description,
+                  keybind: spec.keybind,
+                  click: spec.disabled ? () => {} : handlers?.[spec.id],
+                },
+          );
+        const openMenu = (event, kind, handlers, context) =>
+          new Menu(menuItems(kind, handlers, context)).open(event);
         const roleFields = (role) => [
-          field("role（与骨骼名称独立）", renamed.get(role) ?? role, (value) =>
-            renamed.set(role, value),
+          field(
+            "role",
+            renamed.get(role) ?? role,
+            (value) => renamed.set(role, value),
+            undefined,
+            "与骨骼名称独立；改 role 名不影响 Group 名称。",
           ),
           field(
-            "绑定 Group（UUID；显式重绑）",
+            "绑定 Group",
             draft.role_bindings[role] ?? "",
             (value) => {
               draft.role_bindings[role] = value;
             },
             groupOptions(),
+            "按 UUID 绑定；换绑只在这里显式选择。",
           ),
-          buttonNode("在大纲选择 / 原生移动旋转", () => {
-            const group = groupList().find(
-              (g) => g.uuid === draft.role_bindings[role],
-            );
-            if (!group)
-              throw Error("ik.role_bindings." + role + ": missing UUID");
-            Modes.options.edit.select();
-            group.select();
-          }),
+          buttonNode("在大纲选择", () => this.selectRole(role)),
         ];
         const roleBranch = (key, label, role, symbol, fields) =>
           branch(key, label, symbol, [
             h("fieldset", [h("legend", label), ...roleFields(role), ...fields]),
           ]);
-        const selected = new Set(selectedBones().map((g) => g.uuid));
         const rows = (a?.chains || []).map((c) => {
           const key = [...chainKeys].find(([, value]) => value === c)[0],
             t = a.targets.find((target) => target.id === c.target_id);
-          const goal = groupList().find(
-            (g) => g.uuid === draft.role_bindings[t?.source_role],
-          );
-          const related = [
-            c.effector_role,
-            ...c.links.map((j) => j.role),
-            t?.source_role,
-          ].some((r) => selected.has(draft.role_bindings[r]));
-          const info =
-            c.links.length +
-            " 关节 · " +
-            (goal?.name || t?.id || c.target_id) +
-            (related ? " · 当前骨骼" : "");
           const chainIcon = h(
             "svg",
             {
@@ -2127,9 +2392,9 @@
               Object.keys(vectors).find(
                 (k) => JSON.stringify(vectors[k]) === JSON.stringify(joint.axis),
               ) || "custom";
-            return roleBranch(
+            const jointNode = roleBranch(
               key + ":joint:" + i,
-              i + 1 + ". " + joint.role + " · HINGE",
+              i + 1 + ". " + joint.role,
               joint.role,
               "adjust",
               [
@@ -2142,61 +2407,94 @@
                   axes,
                 ),
                 vectorField(
-                  "axis（单位向量）",
+                  "axis",
                   joint.axis,
                   (value) => {
                     joint.axis = value;
                   },
                   0.01,
+                  "单位向量",
                 ),
                 vectorField(
-                  "reference_direction（单位且与 axis 正交）",
+                  "reference_direction",
                   joint.reference_direction,
                   (value) => {
                     joint.reference_direction = value;
                   },
                   0.01,
+                  "单位向量，且与 axis 正交",
                 ),
                 rotationField(
-                  "轴框架旋转 / °（XYZ）",
+                  "轴框架旋转",
                   joint.frame_orientation,
                   (value) => {
                     joint.frame_orientation = value;
                   },
+                  "°（XYZ）",
                 ),
-                field("min / °", joint.min, (value) => {
+                field("min", joint.min, (value) => {
                   joint.min = value;
-                }),
-                field("max / °", joint.max, (value) => {
+                }, undefined, "°"),
+                field("max", joint.max, (value) => {
                   joint.max = value;
-                }),
+                }, undefined, "°"),
               ],
             );
+            jointNode.showContextMenu = (event) =>
+              openMenu(
+                event,
+                "joint",
+                {
+                  rename: () => this.renameRole(joint.role),
+                  select_group: () => this.act(() => this.selectRole(joint.role)),
+                  copy_role: () => this.act(() => this.copyRole(joint.role)),
+                },
+                {
+                  role: joint.role,
+                  bound: !!groupList().find((g) => g.uuid === draft.role_bindings[joint.role]),
+                },
+              );
+            return jointNode;
           });
-          children.push(
-            roleBranch(
-              key + ":tip",
-              "tip · 独立末端",
-              c.effector_role,
-              "my_location",
-              [
-                vectorField(
-                  "TCP offset 位置 / px",
-                  c.effector_offset.position,
-                  (value) => {
-                    c.effector_offset.position = value;
-                  },
-                ),
-                rotationField(
-                  "TCP offset 旋转 / °（XYZ）",
-                  c.effector_offset.orientation,
-                  (value) => {
-                    c.effector_offset.orientation = value;
-                  },
-                ),
-              ],
-            ),
+          const tip = roleBranch(
+            key + ":tip",
+            "tip",
+            c.effector_role,
+            "my_location",
+            [
+              vectorField(
+                "TCP offset 位置",
+                c.effector_offset.position,
+                (value) => {
+                  c.effector_offset.position = value;
+                },
+                1,
+                "px",
+              ),
+              rotationField(
+                "TCP offset 旋转",
+                c.effector_offset.orientation,
+                (value) => {
+                  c.effector_offset.orientation = value;
+                },
+                "°（XYZ）",
+              ),
+            ],
           );
+          tip.showContextMenu = (event) =>
+            openMenu(
+              event,
+              "tip",
+              {
+                rename: () => this.renameRole(c.effector_role),
+                select_group: () => this.act(() => this.selectRole(c.effector_role)),
+              },
+              {
+                role: c.effector_role,
+                bound: !!groupList().find((g) => g.uuid === draft.role_bindings[c.effector_role]),
+              },
+            );
+          children.push(tip);
           const labels = {
             position_tolerance: "位置容差 / px",
             orientation_tolerance: "朝向容差 / °",
@@ -2245,74 +2543,85 @@
               ),
             ]),
           );
-          if (t)
-            children.push(
-              roleBranch(
-                key + ":target",
-                "目标 " +
-                  t.id +
-                  " · " +
-                  IK_MASK.filter((k) => t.mask[k]).join(" / "),
-                t.source_role,
-                "flag",
-                [
-                  field("目标 id", t.id, (value) => {
-                    a.chains.forEach((chain) => {
-                      if (chain.target_id === t.id) chain.target_id = value;
-                    });
-                    t.id = value;
+          if (t) {
+            const target = roleBranch(
+              key + ":target",
+              "目标 " +
+                t.id +
+                " · " +
+                IK_MASK.filter((k) => t.mask[k]).join(" / "),
+              t.source_role,
+              "flag",
+              [
+                field("目标 id", t.id, (value) => {
+                  a.chains.forEach((chain) => {
+                    if (chain.target_id === t.id) chain.target_id = value;
+                  });
+                  t.id = value;
+                }),
+                ...IK_MASK.map((k) =>
+                  field("mask." + k, t.mask[k], (value) => {
+                    t.mask[k] = value;
                   }),
-                  ...IK_MASK.map((k) =>
-                    field("mask." + k, t.mask[k], (value) => {
-                      t.mask[k] = value;
-                    }),
-                  ),
-                  field("position weight", t.weights.position, (value) => {
-                    t.weights.position = value;
-                  }),
-                  field("orientation weight", t.weights.orientation, (value) => {
-                    t.weights.orientation = value;
-                  }),
-                  vectorField(
-                    "source offset 位置 / px",
-                    t.source_offset.position,
-                    (value) => {
-                      t.source_offset.position = value;
-                    },
-                  ),
-                  rotationField(
-                    "source offset 旋转 / °（XYZ）",
-                    t.source_offset.orientation,
-                    (value) => {
-                      t.source_offset.orientation = value;
-                    },
-                  ),
-                ],
-              ),
+                ),
+                field("position weight", t.weights.position, (value) => {
+                  t.weights.position = value;
+                }),
+                field("orientation weight", t.weights.orientation, (value) => {
+                  t.weights.orientation = value;
+                }),
+                vectorField(
+                  "source offset 位置",
+                  t.source_offset.position,
+                  (value) => {
+                    t.source_offset.position = value;
+                  },
+                  1,
+                  "px",
+                ),
+                rotationField(
+                  "source offset 旋转",
+                  t.source_offset.orientation,
+                  (value) => {
+                    t.source_offset.orientation = value;
+                  },
+                  "°（XYZ）",
+                ),
+              ],
             );
-          children.push({
-            uuid: "kasuga-tools-" + key,
-            fields: [
-              h(
-                "p",
-                { class: "kasuga-hint" },
-                "HINGE / BIND · KEEP_LAST_VALID / COMPOSE；链顺序按实际父子关系校验，静态编辑姿态为 q=0。",
-              ),
-              buttonNode(
-                "删除 IK 链",
-                () => commitLibIk(removeIkChain(result(), c.id)),
-                "delete-lib-ik",
-              ),
-            ],
-          });
+            const referencedBy = a.chains.find((chain) => chain.target_id === t.id)?.id;
+            target.showContextMenu = (event) =>
+              openMenu(
+                event,
+                "target",
+                {
+                  rename: () => this.renameTargetId(t),
+                  select_goal: () => this.act(() => this.selectRole(t.source_role)),
+                  delete: () => this.act(() => this.deleteTarget(t.id)),
+                },
+                {
+                  role: t.source_role,
+                  bound: !!groupList().find((g) => g.uuid === draft.role_bindings[t.source_role]),
+                  referencedBy,
+                },
+              );
+            children.push(target);
+          }
           const node = treeNode(key, c.id, "chain", children, state.open);
           node.chainId = c.id;
           node.chainIcon = chainIcon;
-          node.secondary = h(
-            "span",
-            { class: "kasuga-ik-secondary", attrs: { title: info } },
-            info,
-          );
+          const solve = this.solveStatus?.[c.id];
+          node.statusIcon =
+            solve && solve.status !== "SATISFIED"
+              ? h(
+                  "i",
+                  {
+                    class: "material-icons notranslate icon",
+                    attrs: { title: solve.text, "aria-label": solve.status },
+                  },
+                  solve.status === "INVALID_INPUT" ? "error" : "warning",
+                )
+              : null;
           node.selected = state.selected === key;
           node.selectOnly = () =>
             this.changed(() => {
@@ -2325,6 +2634,21 @@
           node.onRename = change((value) => {
             c.id = value;
           });
+          node.showContextMenu = (event) =>
+            openMenu(
+              event,
+              "chain",
+              {
+                rename: () => this.focusChainName(node),
+                select_base: () => this.act(() => this.selectRole(c.root)),
+                add_target: () => this.act(() => this.addTarget(c.id)),
+                delete: () => this.act(() => this.deleteChain(c.id)),
+              },
+              {
+                baseRole: c.root,
+                baseBound: !!groupList().find((g) => g.uuid === draft.role_bindings[c.root]),
+              },
+            );
           return h(TreeItem, {
             key,
             props: {
@@ -2358,15 +2682,10 @@
         ]);
         if (!draft)
           return h("section", { class: "kasuga-lib-ik" }, [
+            h("div", { class: "kasuga-ik-toolbar" }),
             heading,
             previewSwitch,
-            buttonNode("新建 lib IK 链…", () => createLibIk(), "create-lib-ik"),
             list,
-            h(
-              "p",
-              { class: "kasuga-hint" },
-              "标定静态 bind 姿态，选择六个连续关节及独立 tip；目标使用空 Group 的原生移动/旋转工具。",
-            ),
           ]);
         const form = h(
           "form",
@@ -2405,15 +2724,10 @@
           ],
         );
         return h("section", { class: "kasuga-lib-ik" }, [
+          h("div", { class: "kasuga-ik-toolbar" }),
           heading,
           previewSwitch,
-          buttonNode("添加 IK 链", () => createLibIk(result()), "create-lib-ik"),
           form,
-          h(
-            "p",
-            { class: "kasuga-hint" },
-            "预览时可用原生工具移动 / 旋转目标；参数自动校验并应用，失败保留上一次合法姿态。",
-          ),
           h("div", { class: "kasuga-row" }, [
             buttonNode("自动同步设置", configureSync),
             buttonNode("立即同步", () => syncToGame(Project)),
@@ -2422,6 +2736,17 @@
       },
     });
     libIkVue.$mount(container);
+    // The add toolbar drives the current draft, so it is re-pointed on every render.
+    libIkAddState.handlers = {
+      addChain: () => libIkVue.act(() => createLibIk(draft ? result() : undefined)),
+      addTarget: () => libIkVue.act(() => {
+        const chainId = state.selected ?? a?.chains[0]?.id;
+        if (!chainId) throw Error("先添加一条 IK 链");
+        libIkVue.addTarget(chainId);
+      }),
+    };
+    libIkAddState.chainId = a ? state.selected ?? a.chains[0].id : undefined;
+    mountLibIkBar(libIkVue.$el);
     return !!existing;
   }
   function refreshConfig(force = false) {
@@ -3439,7 +3764,6 @@
       #panel_kasuga_components select {max-width:100%;margin-right:5px}
       #panel_kasuga_components .kasuga-apply {position:sticky;bottom:0;background:var(--color-back);padding:6px 0}
       #panel_kasuga_components .kasuga-chain-icon {width:20px;height:20px;flex:0 0 20px;margin-top:2px}
-      #panel_kasuga_components .kasuga-ik-secondary {color:var(--color-subtle_text);font-size:11px;max-width:55%;overflow:hidden;text-overflow:ellipsis}
       #panel_kasuga_components .kasuga-ik-fields {margin-left:calc(var(--indentation) * var(--indentation-offset));min-width:0}
       #panel_kasuga_components .kasuga-ik-fields fieldset {border:0;padding:0;margin:0;min-width:0}
       #panel_kasuga_components .kasuga-ik-fields > fieldset > legend {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
@@ -4140,7 +4464,13 @@
       for (const id of runtimes.keys()) if (!ik.asset.chains.some(c => c.id === id)) runtimes.delete(id);
       preview.solveMilliseconds = performance.now() - start;
       if (libIkVue && performance.now() - (preview.statusTime || 0) > 250) {
-        libIkVue.status = preview.validationError || [...diagnostics].map(([id, r]) => r.message || `${id}: ${r.status} · p=${r.positionResidual?.toFixed(6) ?? "—"} block · R=${r.orientationResidual?.toFixed(6) ?? "—"} rad`).join("；");
+        // Successful chains stay silent; failures show a native icon on the row.
+        const solveStatus = Object.fromEntries([...diagnostics].map(([id, r]) => [id, {
+          status: r.status,
+          text: r.message || `${r.status} · p=${r.positionResidual?.toFixed(6) ?? "—"} block · R=${r.orientationResidual?.toFixed(6) ?? "—"} rad`,
+        }]));
+        // Assigning on every tick would re-render the tree at 4 Hz.
+        if (JSON.stringify(solveStatus) !== JSON.stringify(libIkVue.solveStatus)) libIkVue.solveStatus = solveStatus;
         preview.statusTime = performance.now();
       }
     }
@@ -4530,6 +4860,7 @@
     onunload() {
       disposeCoordinateToolbars();
       destroyLibIkUI();
+      disposeLibIkBar();
       lightDialog?.hide();
       lightDialog?.delete();
       lightDialog = null;

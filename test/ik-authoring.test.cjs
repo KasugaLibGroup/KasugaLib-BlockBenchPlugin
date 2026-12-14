@@ -355,16 +355,16 @@ test("authoring form commits independent role, axis, limit, offset, mask and sol
   const f = fixture(), h = host(f.groups, {ik: f.ik}), root = new Node("section");
   assert.equal(h.api.renderLibIk(root), true);
   const form = root.querySelectorAll("form")[0];
-  const row = root.querySelectorAll("fieldset").find(n => n.children[0].textContent === "1. j1 · HINGE");
+  const row = root.querySelectorAll("fieldset").find(n => n.children[0].textContent === "1. j1");
   const control = (parent, label, tag = "input") => parent.querySelectorAll("label").find(n => n.textContent === label)
     .parentNode.querySelectorAll(tag === "select" ? ".bb-select" : tag)[0];
   const edit = (node, value) => { node.value = value; node.oninput(); };
-  edit(control(row, "role（与骨骼名称独立）"), "shoulder");
+  edit(control(row, "role"), "shoulder");
   edit(control(row, "轴预设", "select"), "X");
   const reference = row.querySelectorAll("div").find(n => n.dataset.coordinateLabel?.startsWith("reference_direction"));
   const referenceInputs = reference.querySelectorAll(".nslide");
   edit(referenceInputs[0], "0"); edit(referenceInputs[1], "1");
-  edit(control(row, "min / °"), "-30"); edit(control(row, "max / °"), "60");
+  edit(control(row, "min"), "-30"); edit(control(row, "max"), "60");
   edit(control(root, "阻尼"), "0.25");
   const mask = control(root, "mask.rz"); mask.checked = false; mask.oninput();
   form.onsubmit({preventDefault() {}});
@@ -458,7 +458,7 @@ test("empty and multi-chain panels build the native tree and expand only the app
   const empty = new Node("section");
   assert.equal(h.api.renderLibIk(empty), false);
   assert.equal(chainRows(empty).length, 0);
-  assert.equal(empty.querySelectorAll("button").filter(n => n.dataset.action === "create-lib-ik").length, 1);
+  assert.equal(empty.querySelectorAll("div").filter(n => n.className.includes("kasuga-ik-toolbar")).length, 1);
   h.api.createLibIk(); h.dialogs.at(-1).onConfirm({id:"arm", base:f.groups[0].uuid, tip:f.groups[6].uuid, goal:f.groups[7].uuid});
   h.api.createLibIk(); h.dialogs.at(-1).onConfirm({id:"second", base:second[0].uuid, tip:second[6].uuid, goal:""});
   assert.deepEqual(h.errors, []);
@@ -482,11 +482,11 @@ test("native coordinate edits capture positions and quaternion rotations exactly
     assert.equal(row.querySelectorAll(".numeric_input_slider").length, 0);
     inputs.forEach((input,i) => { input.value = String(values[i]); input.oninput(); });
   };
-  editVector("axis（单位向量）", [0,0,1]);
-  editVector("reference_direction（单位且与 axis 正交）", [1,0,0]);
-  editVector("轴框架旋转 / °（XYZ）", [10,20,30]);
-  editVector("TCP offset 位置 / px", [4,5,6]); editVector("TCP offset 旋转 / °（XYZ）", [15,25,35]);
-  editVector("source offset 位置 / px", [-2,3,4]); editVector("source offset 旋转 / °（XYZ）", [-10,30,45]);
+  editVector("axis", [0,0,1]);
+  editVector("reference_direction", [1,0,0]);
+  editVector("轴框架旋转", [10,20,30]);
+  editVector("TCP offset 位置", [4,5,6]); editVector("TCP offset 旋转", [15,25,35]);
+  editVector("source offset 位置", [-2,3,4]); editVector("source offset 旋转", [-10,30,45]);
   root.querySelector("form").onsubmit({preventDefault(){}});
   const captured = copy(h.api.capture().ik), c = captured.asset.chains[0], t = captured.asset.targets[0];
   assert.deepEqual(c.links[0].axis, [0,0,1]); assert.deepEqual(c.links[0].reference_direction, [1,0,0]);
@@ -542,4 +542,49 @@ test("coordinate gesture commits multiple changes in exactly one Undo transactio
   assert.equal(h.edits.length,1);assert.equal(h.edits[0].kasuga_metadata,true);
   assert.deepEqual(copy(h.api.capture().ik.asset.chains[0].effector_offset.position),[4,2,3]);
   resource.dispose();
+});
+
+test("IK panel menus list node entries and disable what the asset cannot do", () => {
+  const ids = (items) => items.filter((item) => item !== "_").map((item) => item.id);
+  assert.deepEqual(ids(core.ikContextMenu("chain", { baseBound: true })), ["rename", "select_base", "add_target", "delete"]);
+  const unboundBase = core.ikContextMenu("chain", { baseBound: false, baseRole: "j1" });
+  assert.equal(unboundBase.find((item) => item.id === "select_base").disabled, true);
+  assert.match(unboundBase.find((item) => item.id === "select_base").reason, /j1/);
+  assert.equal(unboundBase.find((item) => item.id === "rename").keybind, "F2");
+  assert.deepEqual(ids(core.ikContextMenu("joint", { bound: true })), ["rename", "select_group", "copy_role"]);
+  assert.equal(core.ikContextMenu("joint", { bound: false, role: "j2" }).find((item) => item.id === "select_group").disabled, true);
+  assert.deepEqual(ids(core.ikContextMenu("tip", { bound: true })), ["rename", "select_group"]);
+  const referenced = core.ikContextMenu("target", { bound: true, referencedBy: "arm" }).find((item) => item.id === "delete");
+  assert.equal(referenced.disabled, true);
+  assert.match(referenced.reason, /arm/);
+  assert.equal(core.ikContextMenu("target", { bound: true }).find((item) => item.id === "delete").disabled, undefined);
+  assert.deepEqual(ids(core.ikContextMenu("solver")), []);
+  const withChain = core.ikAddMenuItems({ chainId: "arm" });
+  assert.deepEqual(ids(withChain), ["chain", "target"]);
+  assert.equal(withChain[1].disabled, undefined);
+  assert.equal(core.ikAddMenuItems({})[1].disabled, true);
+  assert.match(core.ikAddMenuItems({})[1].reason, /IK 链/);
+});
+
+test("adding an IK target repoints the chain, releases the old goal and deletes only orphans", () => {
+  const f = fixture(), goal = { id: "40000000-0000-4000-8000-000000000001", name: "arm_goal" };
+  const next = core.appendIkTarget(f.ik, "arm", goal);
+  // The taken target id keeps the existing goal reachable; the new one is deduplicated.
+  assert.equal(next.asset.chains[0].target_id, "arm_goal_2");
+  assert.deepEqual(next.asset.targets.map((t) => [t.id, t.source_role]), [["arm_goal_2", "arm_goal"]]);
+  assert.equal(next.role_bindings.arm_goal, goal.id);
+  assert.equal(next.asset.roles.includes("goal"), false);
+  assert.deepEqual(next.asset.roles, [...roles.slice(0, 7), "arm_goal"]);
+  const groups = f.groups.map((g) => ({ ...g, kasuga_bone: { ...g.kasuga_bone } }));
+  groups[7].kasuga_bone = {};
+  groups.push({ uuid: goal.id, name: goal.name, parent: null, origin: [0, 0, 0], children: [],
+    kasuga_bone: { ik_role: "arm_goal" }, kasuga_components: {} });
+  assert.deepEqual(core.captureIk(next.asset, groups), next);
+  assert.throws(() => core.removeIkTarget(next, "arm_goal_2"), /still referenced by chain arm/);
+  assert.throws(() => core.appendIkTarget(next, "missing", goal), /missing chain/);
+  const orphan = copy(f.ik);
+  orphan.asset.roles.push("spare");
+  orphan.asset.targets.push({ ...copy(f.ik.asset.targets[0]), id: "spare", source_role: "spare" });
+  orphan.role_bindings.spare = "50000000-0000-4000-8000-000000000001";
+  assert.deepEqual(core.removeIkTarget(orphan, "spare"), f.ik);
 });
