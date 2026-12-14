@@ -106,6 +106,46 @@
         weights: { position: 1, orientation: 1 } }], diamonds: [],
     };
   }
+  function uniqueIkName(preferred, used) {
+    identifier(preferred, "ik.identifier");
+    let name = preferred, suffix = 2;
+    while (used.has(name)) name = preferred + "_" + suffix++;
+    used.add(name); return name;
+  }
+  // Reuse a role only for the same UUID. New Groups never steal old bindings.
+  function appendIkChain(ik, participants, goal, id) {
+    identifier(id, "ik.asset.chains.id");
+    if (ik?.asset.chains.some(c => c.id === id)) throw Error("ik.asset.chains.id: duplicate chain " + id);
+    const used = new Set(ik?.asset.roles || []), bindings = { ...ik?.role_bindings };
+    const roles = [...participants, goal].map(b => {
+      const existing = Object.keys(bindings).find(role => bindings[role] === b.id);
+      if (existing) return existing;
+      const role = uniqueIkName(b.ik_role ?? b.name, used);
+      bindings[role] = b.id; return role;
+    });
+    const added = createIkAsset(roles, id), asset = ik ? clone(ik.asset) : added;
+    if (ik) {
+      const targetId = uniqueIkName(added.targets[0].id, new Set(asset.targets.map(t => t.id)));
+      added.targets[0].id = added.chains[0].target_id = targetId;
+      asset.chains.push(added.chains[0]); asset.targets.push(added.targets[0]);
+      asset.roles = [...new Set([...asset.roles, ...roles])];
+    }
+    return { asset, role_bindings: bindings };
+  }
+  function removeIkChain(ik, id) {
+    const result = clone(ik), a = result.asset;
+    if (!a.chains.some(c => c.id === id)) throw Error("ik.asset.chains.id: missing chain " + id);
+    a.chains = a.chains.filter(c => c.id !== id);
+    // A lib asset requires at least one chain; deleting the last removes the asset.
+    if (!a.chains.length) return undefined;
+    const targets = new Set(a.chains.map(c => c.target_id));
+    a.targets = a.targets.filter(t => targets.has(t.id));
+    const roles = new Set(a.chains.flatMap(c => [c.root, c.effector_role, ...c.links.map(j => j.role)]));
+    a.targets.forEach(t => roles.add(t.source_role));
+    a.roles = a.roles.filter(r => roles.has(r));
+    result.role_bindings = Object.fromEntries(a.roles.map(r => [r, result.role_bindings[r]]));
+    return result;
+  }
   function roleBindings(bones, roles) {
     if (!Array.isArray(roles)) throw Error("ik.asset.roles: array required");
     const required = new Set(), entries = [], seen = new Set();
@@ -841,7 +881,7 @@
     attachExtension,
     boneHandleProfile,
     lightTint,
-    createIkAsset, collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
+    createIkAsset, appendIkChain, removeIkChain, collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
@@ -1218,9 +1258,10 @@
   }
   function commitLibIk(ik) {
     const candidates = groupList().map(g => ({ ...g, kasuga_bone: clone(g.kasuga_bone || {}) }));
-    hydrateIk(ik, candidates);
-    const captured = captureIk(ik.asset, candidates), data = capture(false);
-    data.ik = captured;
+    if (ik) hydrateIk(ik, candidates);
+    else candidates.forEach(g => { delete g.kasuga_bone.ik_role; });
+    const captured = ik ? captureIk(ik.asset, candidates) : undefined, data = capture(false);
+    if (captured) data.ik = captured; else delete data.ik;
     data.bones = data.bones.map(b => {
       const g = candidates.find(g => g.uuid === b.id);
       return { ...b, parent: g.parent?.uuid ?? null, ik_role: g.kasuga_bone.ik_role };
@@ -1230,18 +1271,19 @@
     Undo.initEdit({ groups: groupList().slice(), kasuga_metadata: true });
     for (const g of groupList()) g.kasuga_bone = clone(candidates.find(c => c.uuid === g.uuid).kasuga_bone);
     Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: captured };
+    if (!captured) delete Project.kasuga_metadata.ik;
     delete Project.kasuga_ik_hydration_error;
     Undo.finishEdit("编辑 lib IK 资产");
     Project.saved = false;
     refreshConfig(true);
   }
-  function createLibIk() {
-    if (Project.kasuga_metadata?.ik) throw Error("已有 lib IK 资产，请在链列表编辑");
+  const ikTreeState = new WeakMap();
+  function createLibIk(existing = Project.kasuga_metadata?.ik) {
     const project = Project, selected = selectedBones()[0];
     const dialog = new Dialog("kasuga_lib_ik_create", {
       title: "新建 lib IK · 六个 HINGE + 独立 tip",
       form: {
-        id: { label: "链 id", type: "text", value: "arm" },
+        id: { label: "链 id", type: "text", value: uniqueIkName("arm", new Set(existing?.asset.chains.map(c => c.id))) },
         base: { label: "第一个关节 Group（base）", type: "select", options: boneOptions(), value: groupList()[0]?.uuid },
         tip: { label: "独立末端 Group（tip，第六关节的子组）", type: "select", options: boneOptions(), value: selected?.uuid },
         goal: { label: "独立空目标 Group（留空创建）", type: "select", options: boneOptions(true), value: "" },
@@ -1258,21 +1300,27 @@
         const participating = [...links.map(b => groupList().find(g => g.uuid === b.id)), tip];
         if (goal && participating.includes(goal)) throw Error("ik.target.source_role: 目标不能是链内骨骼");
         // Validate the prospective skeleton before opening an Undo edit or creating a goal.
-        const goalId = goal?.uuid || guid(), goalName = goal?.name || `${values.id}_goal`;
-        const roles = [...participating.map(g => g.kasuga_bone?.ik_role ?? g.name), goal?.kasuga_bone?.ik_role ?? goalName];
-        const asset = createIkAsset(roles, values.id), ids = [...participating.map(g => g.uuid), goalId];
+        const goalId = goal?.uuid || guid(), goalName = goal?.name || uniqueIkName(values.id + "_goal", new Set(groupList().map(g => g.name)));
+        const describe = g => ({ id: g.uuid, name: g.name, ik_role: g.kasuga_bone?.ik_role });
+        const next = appendIkChain(existing, participating.map(describe),
+          goal ? describe(goal) : { id: goalId, name: goalName }, values.id);
+        const roleById = new Map(Object.entries(next.role_bindings).map(([r, uuid]) => [uuid, r]));
         const candidate = clone(data);
         candidate.bones.forEach(b => { b.parent = groupList().find(g => g.uuid === b.id).parent?.uuid ?? null; });
         if (!goal) candidate.bones.push({ id: goalId, name: goalName, parent: null, pivot: tip.origin.slice(), components: {} });
-        candidate.bones.forEach(b => { const i = ids.indexOf(b.id); if (i >= 0) b.ik_role = roles[i]; });
-        candidate.ik = { asset, role_bindings: Object.fromEntries(roles.map((r, i) => [r, ids[i]])) };
+        candidate.bones.forEach(b => { delete b.ik_role; if (roleById.has(b.id)) b.ik_role = roleById.get(b.id); });
+        candidate.ik = next;
         validate(candidate);
         stopPreview();
         const undoGroups = groupList().slice();
         Undo.initEdit({ groups: undoGroups, outliner: true, kasuga_metadata: true });
         if (!goal) { goal = new Group({ name: goalName, origin: tip.origin.slice() }, goalId).init(); undoGroups.push(goal); }
-        [...participating, goal].forEach((g, i) => { g.kasuga_bone = { ...g.kasuga_bone, ik_role: roles[i] }; });
+        groupList().forEach(g => {
+          g.kasuga_bone = { ...g.kasuga_bone }; delete g.kasuga_bone.ik_role;
+          if (roleById.has(g.uuid)) g.kasuga_bone.ik_role = roleById.get(g.uuid);
+        });
         Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(candidate.ik) };
+        ikTreeState.set(Project, { selected: values.id, open: new Set([values.id]), rows: new Set() });
         delete Project.kasuga_ik_hydration_error;
         Undo.finishEdit("创建 lib IK 六关节链与目标");
         Project.saved = false; dialog.hide(); refreshConfig(true); Canvas.updateAll();
@@ -1281,125 +1329,755 @@
     dialog.show();
   }
   let ikInputSerial = 0;
-  function ikInput(parent, label, value, change, options) {
-    const row = element("div", { className: "kasuga-field" }), id = `kasuga-ik-field-${++ikInputSerial}`;
-    const input = options ? element("select", { id }) : element("input", {
-      id, type: typeof value === "boolean" ? "checkbox" : typeof value === "number" ? "number" : "text",
-      step: "any", spellcheck: false,
+  function nativeVectorInput(parent, label, value, change, step = 1) {
+    const row = element("div", {
+      className: "dialog_vector_group kasuga-coordinate",
     });
-    input.name = id;
-    if (options) Object.entries(options).forEach(([key, text]) => input.append(element("option", { value: key }, text)));
-    if (typeof value === "boolean") input.checked = value;
-    else { input.value = String(value); input.required = true; }
-    const heading = element("label", { htmlFor: id, className: "kasuga-label" }, label);
-    if (typeof value === "boolean") row.append(input, heading); else row.append(heading, input);
-    input.oninput = input.onchange = () => {
-      input.removeAttribute("aria-invalid");
-      change(typeof value === "boolean" ? input.checked : typeof value === "number" ? input.valueAsNumber : input.value);
-    };
-    parent.append(row); return input;
-  }
-  function ikVectorInput(parent, label, value, change) {
-    const row = element("fieldset", { className: "kasuga-ik-vector" });
-    row.append(element("legend", {}, label));
     const draft = value.slice();
-    draft.forEach((v, i) => ikInput(row, ["X", "Y", "Z"][i], v, next => { draft[i] = next; change(draft.slice()); }));
+    draft.forEach((v, i) => {
+      const id = "kasuga-coordinate-" + ++ikInputSerial,
+        axis = ["X", "Y", "Z"][i];
+      const update = (next) => {
+        draft[i] = next;
+        change(draft.slice());
+      };
+      // 5.2 uses onChange for both typing and dragging; other hosts use onInput.
+      const control = new Interface.CustomElements.NumericInput(id, {
+        value: v,
+        min: -Infinity,
+        max: Infinity,
+        step,
+        onInput: update,
+        onChange: update,
+        onBlur: () => update(control.value),
+      });
+      const input = control.node.querySelector("input");
+      input.name = id;
+      input.setAttribute("aria-label", label + " " + axis);
+      row.append(
+        element(
+          "label",
+          { htmlFor: id, className: "color_" + axis.toLowerCase() },
+          axis,
+        ),
+        control.node,
+      );
+    });
     parent.append(row);
+    return row;
   }
-  function ikRotationInput(parent, label, value, change) {
-    ikVectorInput(parent, label, degreesFromQuaternion(value), degrees =>
-      change(degrees.every(Number.isFinite) ? quaternionFromDegrees(degrees) : [NaN, NaN, NaN, NaN]));
+  let libIkVue;
+  function destroyLibIkUI() {
+    libIkVue?.$destroy();
+    libIkVue = null;
+  }
+  // Transplant only the native outliner rules scoped to #cubes_list.
+  // All row/icon/name/hover/selection styles are global Blockbench classes.
+  function nativeIkOutlinerCss() {
+    const rules = [],
+      seen = new Set();
+    const walk = (sheet) => {
+      if (!sheet || seen.has(sheet)) return;
+      seen.add(sheet);
+      try {
+        for (const rule of sheet.cssRules) {
+          if (
+            ["#cubes_list ul", "#cubes_list .outliner_line_guide"].includes(
+              rule.selectorText,
+            )
+          )
+            rules.push(rule.cssText.replaceAll("#cubes_list", ".kasuga-ik-tree"));
+          if (rule.styleSheet) walk(rule.styleSheet);
+          else if (rule.cssRules?.length) walk(rule);
+        }
+      } catch (_) {
+        /* Cross-origin sheets are unrelated to the local host theme. */
+      }
+    };
+    [...document.styleSheets].forEach(walk);
+    return rules.join("\n");
+  }
+  function libIkTreeComponent() {
+    const NativeTree = Vue.component("vue-tree-item");
+    if (!NativeTree)
+      throw Error("Blockbench vue-tree-item component is unavailable");
+    const compiled = Vue.compile(NativeTree.options.template);
+    const component = {
+      extends: NativeTree,
+      staticRenderFns: compiled.staticRenderFns,
+      computed: {
+        // These nodes belong to an asset editor, not Outliner.root.
+        visible_children() {
+          return this.node.children || [];
+        },
+      },
+      methods: {
+        isNodeDisplayed() {
+          return true;
+        },
+        renameOutliner() {},
+      },
+      render(h) {
+        const node = this.node;
+        if (node.fields)
+          return h(
+            "li",
+            {
+              class: "kasuga-ik-fields",
+              style: { "--indentation": this.depth },
+            },
+            node.fields,
+          );
+        const tree = compiled.render.call(this, h),
+          header = tree.children.find((v) => v.tag === "div");
+        // Retain the native renderer; change only the asset-specific icon/name/summary.
+        if (node.chainId !== undefined) {
+          tree.data.class = [tree.data.class, "kasuga-ik-chain"];
+          tree.data.attrs["data-chain"] = node.chainId;
+          const childList = tree.children.find((v) => v.tag === "ul");
+          if (childList)
+            childList.data = { ...childList.data, class: "kasuga-ik-children" };
+          const iconIndex = header.children.findIndex(
+            (v) => v.componentOptions?.tag === "dynamic-icon",
+          );
+          header.children.splice(iconIndex, 1, node.chainIcon);
+          header.children.push(node.secondary);
+          const input = header.children.find((v) => v.tag === "input");
+          input.data.attrs.disabled = false;
+          input.data.attrs["aria-label"] = "链 id";
+          input.data.class = [input.data.class, "renaming"];
+          input.data.on = {
+            ...input.data.on,
+            click: (event) => event.stopPropagation(),
+            focus: node.selectOnly,
+            input: (event) => {
+              if (!event.target.composing) node.onRename(event.target.value);
+            },
+          };
+        }
+        const opener = header.children.find(
+          (v) =>
+            v.tag === "i" && v.data?.staticClass?.includes("icon-open-state"),
+        );
+        if (opener) {
+          opener.data.attrs = {
+            ...opener.data.attrs,
+            role: "button",
+            tabindex: 0,
+            "aria-expanded": String(node.isOpen),
+            "aria-label": (node.isOpen ? "收起 " : "展开 ") + node.name,
+          };
+          opener.data.on.keydown = (event) => {
+            if (!event.isComposing && ["Enter", " "].includes(event.key)) {
+              event.preventDefault();
+              event.stopPropagation();
+              node.isOpen = !node.isOpen;
+            }
+          };
+        }
+        return tree;
+      },
+    };
+    component.components = { "vue-tree-item": component };
+    return component;
   }
   function renderLibIk(root) {
-    const section = element("section", { className: "kasuga-lib-ik" });
-    section.append(element("h3", {}, "lib IK · DLS 六关节"));
-    root.append(section);
-    if (!Project.kasuga_metadata?.ik) {
-      section.append(element("p", { className: "kasuga-hint" }, "标定静态 bind 姿态，选择六个连续关节及独立 tip；目标使用空 Group 的原生移动/旋转工具。"));
-      button("新建 lib IK 链…", createLibIk, section, "create-lib-ik");
-      return false;
-    }
-    const project = Project, draft = clone(Project.kasuga_metadata.ik), a = draft.asset;
-    const form = element("form"), status = element("p", { className: "kasuga-status", tabIndex: -1 });
-    form.setAttribute("aria-label", "lib IK 资产编辑"); status.setAttribute("role", "status");
-    const renamed = new Map(a.roles.map(r => [r, r]));
-    const roleRow = (parent, role, label) => {
-      const row = element("fieldset"); row.append(element("legend", {}, label));
-      ikInput(row, "role（与骨骼名称独立）", role, value => renamed.set(role, value));
-      ikInput(row, "绑定 Group（UUID；显式重绑）", draft.role_bindings[role] ?? "", value => { draft.role_bindings[role] = value; },
-        Object.fromEntries([["", "请选择 Group"], ...groupList().filter(g => g.export !== false).map(g => [g.uuid, g.name])]));
-      button("在大纲选择 / 原生移动旋转", () => {
-        const group = groupList().find(g => g.uuid === draft.role_bindings[role]);
-        if (!group) throw Error(`ik.role_bindings.${role}: missing UUID`);
-        Modes.options.edit.select(); group.select();
-      }, row);
-      parent.append(row); return row;
+    destroyLibIkUI();
+    const container = element("section");
+    root.append(container);
+    const project = Project,
+      existing = Project.kasuga_metadata?.ik;
+    const draft = existing ? clone(existing) : undefined,
+      a = draft?.asset;
+    const state = ikTreeState.get(project) || {
+      selected: a?.chains[0].id,
+      open: new Set(a ? [a.chains[0].id] : []),
+      rows: new Set(),
     };
-    for (const c of a.chains) {
-      const chain = element("details", { open: true }); chain.append(element("summary", {}, `链 ${c.id} · base → tip`));
-      ikInput(chain, "链 id", c.id, value => { c.id = value; });
-      chain.append(element("p", { className: "kasuga-hint" }, "HINGE / BIND · KEEP_LAST_VALID / COMPOSE；链顺序按实际父子关系校验，静态编辑姿态为 q=0。"));
-      c.links.forEach((joint, i) => {
-        const row = roleRow(chain, joint.role, `${i + 1}. ${joint.role} · HINGE`);
-        const axes = { custom: "任意向量", X: "+X", nX: "−X", Y: "+Y", nY: "−Y", Z: "+Z", nZ: "−Z" },
-          vectors = { X: [1, 0, 0], nX: [-1, 0, 0], Y: [0, 1, 0], nY: [0, -1, 0], Z: [0, 0, 1], nZ: [0, 0, -1] };
-        const preset = Object.keys(vectors).find(k => JSON.stringify(vectors[k]) === JSON.stringify(joint.axis)) || "custom";
-        let axisField;
-        ikInput(row, "轴预设", preset, value => {
-          if (value === "custom") return;
-          const axis = vectors[value].slice(); joint.axis = axis;
-          axisField.querySelectorAll("input").forEach((input, n) => { input.value = axis[n]; input.dispatchEvent(new Event("input")); });
-        }, axes);
-        ikVectorInput(row, "axis（单位向量）", joint.axis, value => { joint.axis = value; });
-        axisField = row.lastElementChild;
-        ikVectorInput(row, "reference_direction（单位且与 axis 正交）", joint.reference_direction, value => { joint.reference_direction = value; });
-        ikRotationInput(row, "轴框架旋转 / °（XYZ）", joint.frame_orientation, value => { joint.frame_orientation = value; });
-        ikInput(row, "min / °", joint.min, value => { joint.min = value; });
-        ikInput(row, "max / °", joint.max, value => { joint.max = value; });
+    if (a && !a.chains.some((c) => c.id === state.selected)) {
+      state.selected = a.chains[0].id;
+      state.open.add(state.selected);
+    }
+    if (existing) ikTreeState.set(project, state);
+    const renamed = new Map((a?.roles || []).map((r) => [r, r])),
+      chainKeys = new Map((a?.chains || []).map((c) => [c.id, c]));
+    const result = () => {
+      const next = clone(draft),
+        rename = (role) => renamed.get(role) ?? role;
+      next.asset.roles = a.roles.map(rename);
+      if (new Set(next.asset.roles).size !== next.asset.roles.length)
+        throw Error("ik.asset.roles: duplicate role");
+      next.role_bindings = Object.fromEntries(
+        Object.entries(draft.role_bindings).map(([r, uuid]) => [rename(r), uuid]),
+      );
+      next.asset.chains.forEach((c) => {
+        c.root = rename(c.root);
+        c.effector_role = rename(c.effector_role);
+        c.links.forEach((j) => {
+          j.role = rename(j.role);
+        });
       });
-      const tip = roleRow(chain, c.effector_role, "tip · 独立末端");
-      ikVectorInput(tip, "TCP offset 位置 / px", c.effector_offset.position, value => { c.effector_offset.position = value; });
-      ikRotationInput(tip, "TCP offset 旋转 / °（XYZ）", c.effector_offset.orientation, value => { c.effector_offset.orientation = value; });
-      const solver = element("details"); solver.append(element("summary", {}, "求解器 · kasuga:dls"));
-      const labels = { position_tolerance: "位置容差 / px", orientation_tolerance: "朝向容差 / °",
-        max_rotation_step: "最大旋转步长 / °", total_step_budget: "总计算预算", iterations: "迭代次数",
-        damping: "阻尼", max_translation_step: "最大平移步长 / px", characteristic_length: "特征长度 / px" };
-      ikInput(solver, "algorithm", c.solver.algorithm, value => { c.solver.algorithm = value; }, { "kasuga:dls": "kasuga:dls" });
-      Object.entries(labels).forEach(([key, label]) => ikInput(solver, label, c.solver[key], value => { c.solver[key] = value; }));
-      c.solver.variable_scales.forEach((v, i) => ikInput(solver, `关节 ${i + 1} variable_scale`, v, value => { c.solver.variable_scales[i] = value; }));
-      ikInput(solver, "seed_strategy", c.solver.seed_strategy, value => { c.solver.seed_strategy = value; },
-        { current: "current（推荐）", bind: "bind", previous: "previous" });
-      chain.append(solver); form.append(chain);
-    }
-    for (const t of a.targets) {
-      const row = roleRow(form, t.source_role, `目标 ${t.id} · POSE / BONE`);
-      ikInput(row, "目标 id", t.id, value => { a.chains.forEach(c => { if (c.target_id === t.id) c.target_id = value; }); t.id = value; });
-      IK_MASK.forEach(key => ikInput(row, `mask.${key}`, t.mask[key], value => { t.mask[key] = value; }));
-      ikInput(row, "position weight", t.weights.position, value => { t.weights.position = value; });
-      ikInput(row, "orientation weight", t.weights.orientation, value => { t.weights.orientation = value; });
-      ikVectorInput(row, "source offset 位置 / px", t.source_offset.position, value => { t.source_offset.position = value; });
-      ikRotationInput(row, "source offset 旋转 / °（XYZ）", t.source_offset.orientation, value => { t.source_offset.orientation = value; });
-    }
-    const submit = element("button", { type: "submit" }, "校验并应用 lib IK"); submit.dataset.action = "apply-lib-ik";
-    form.append(status, submit);
-    button("放弃修改", () => refreshConfig(true), form, "reset-lib-ik");
-    form.onsubmit = event => {
-      event.preventDefault();
-      try {
-        if (Project !== project) throw Error("项目已切换，请重新编辑");
-        const result = clone(draft), rename = role => renamed.get(role) ?? role;
-        result.asset.roles = a.roles.map(rename);
-        result.role_bindings = Object.fromEntries(Object.entries(draft.role_bindings).map(([role, uuid]) => [rename(role), uuid]));
-        result.asset.chains.forEach(c => { c.root = rename(c.root); c.effector_role = rename(c.effector_role); c.links.forEach(j => { j.role = rename(j.role); }); });
-        result.asset.targets.forEach(t => { t.source_role = rename(t.source_role); });
-        commitLibIk(result);
-      } catch (error) { status.textContent = error.message; status.focus(); }
+      next.asset.targets.forEach((t) => {
+        t.source_role = rename(t.source_role);
+      });
+      return next;
     };
-    section.append(form);
-    section.append(element("p", { className: "kasuga-hint" }, "保存并导出 bbmodel；本阶段不提供六维 DLS 视窗求解预览。"));
-    const sync = element("div", { className: "kasuga-row" });
-    button("自动同步设置", configureSync, sync); button("立即同步", () => syncToGame(Project), sync); section.append(sync);
-    return true;
+    const nextState = () => ({
+      selected: chainKeys.get(state.selected)?.id || state.selected,
+      open: new Set([...state.open].map((key) => chainKeys.get(key)?.id || key)),
+      rows: new Set(
+        [...state.rows].map((key) => {
+          const old = [...chainKeys.keys()]
+            .sort((x, y) => y.length - x.length)
+            .find((id) => key.startsWith(id + ":"));
+          return old ? chainKeys.get(old).id + key.slice(old.length) : key;
+        }),
+      ),
+    });
+    const groupOptions = () =>
+      Object.fromEntries([
+        ["", { name: "请选择 Group", icon: "help_outline" }],
+        ...groupList()
+          .filter((g) => g.export !== false)
+          .map((g) => [g.uuid, { name: g.name, icon: "folder" }]),
+      ]);
+    const TreeItem = libIkTreeComponent();
+    libIkVue = new Vue({
+      data: () => ({ draft, revision: 0, status: "" }),
+      methods: {
+        changed(fn) {
+          fn();
+          this.revision++;
+        },
+        act(fn) {
+          try {
+            if (Project !== project) throw Error("项目已切换，请重新编辑");
+            fn();
+          } catch (error) {
+            this.status = error.message;
+            this.$nextTick(() => this.$refs.status?.focus());
+          }
+        },
+        labelInputs() {
+          this.$el.querySelectorAll(".numeric_input").forEach((node) => {
+            const input = node.querySelector("input");
+            input.id = input.name = node.dataset.inputId;
+            input.setAttribute("aria-label", node.dataset.inputLabel);
+          });
+        },
+      },
+      mounted() {
+        this.labelInputs();
+      },
+      updated() {
+        this.labelInputs();
+      },
+      render(h) {
+        const view = this;
+        void this.revision;
+        const change = (fn) => (value) => this.changed(() => fn(value));
+        const buttonNode = (label, fn, action) =>
+          h(
+            "button",
+            {
+              attrs: { type: "button", "data-action": action },
+              on: { click: () => this.act(fn) },
+            },
+            label,
+          );
+        const numeric = (label, value, fn, step = 1) => {
+          const id = "kasuga-ik-native-" + ++ikInputSerial;
+          return h("numeric-input", {
+            props: { value, min: -Infinity, max: Infinity, step },
+            attrs: { "data-input-id": id, "data-input-label": label },
+            on: { input: change(fn) },
+          });
+        };
+        const field = (label, value, fn, options) => {
+          const id = "kasuga-ik-field-" + ++ikInputSerial;
+          const labelNode = h(
+            "label",
+            { class: "kasuga-label", attrs: { for: id } },
+            label,
+          );
+          let input;
+          if (options)
+            input = h("select-input", {
+              props: { value, options },
+              attrs: { id, "aria-label": label },
+              on: { input: change(fn) },
+            });
+          else if (typeof value === "number") {
+            input = numeric(label, value, fn);
+            input.data.attrs["data-input-id"] = id;
+          } else
+            input = h("input", {
+              attrs: {
+                id,
+                name: id,
+                type: typeof value === "boolean" ? "checkbox" : "text",
+                required: typeof value !== "boolean",
+                spellcheck: false,
+              },
+              domProps:
+                typeof value === "boolean" ? { checked: value } : { value },
+              on: {
+                input: (event) =>
+                  change(fn)(
+                    typeof value === "boolean"
+                      ? event.target.checked
+                      : event.target.value,
+                  ),
+              },
+            });
+          return h(
+            "div",
+            { class: "kasuga-field" },
+            typeof value === "boolean" ? [input, labelNode] : [labelNode, input],
+          );
+        };
+        const vectorField = (label, values, fn, step = 1) => {
+          const draftValues = values.slice();
+          return h("fieldset", { class: "kasuga-ik-vector" }, [
+            h("legend", label),
+            h(
+              "div",
+              { class: "dialog_vector_group kasuga-coordinate" },
+              values.flatMap((v, i) => {
+                const axis = ["X", "Y", "Z"][i],
+                  control = numeric(
+                    label + " " + axis,
+                    v,
+                    (next) => {
+                      draftValues[i] = next;
+                      fn(draftValues.slice());
+                    },
+                    step,
+                  );
+                return [
+                  h(
+                    "label",
+                    {
+                      class: "color_" + axis.toLowerCase(),
+                      attrs: { for: control.data.attrs["data-input-id"] },
+                    },
+                    axis,
+                  ),
+                  control,
+                ];
+              }),
+            ),
+          ]);
+        };
+        const rotationField = (label, q, fn) =>
+          vectorField(label, degreesFromQuaternion(q), (degrees) =>
+            fn(quaternionFromDegrees(degrees)),
+          );
+        const treeNode = (key, label, symbol, children, set) => ({
+          uuid: "kasuga-ik-" + key,
+          name: label,
+          icon: symbol,
+          type: "kasuga_ik",
+          children,
+          buttons: [],
+          color: -1,
+          locked: false,
+          title: label,
+          parent: { selected: false },
+          selected: false,
+          scope: 0,
+          get isOpen() {
+            return set.has(key);
+          },
+          set isOpen(value) {
+            if (value) set.add(key);
+            else set.delete(key);
+            view.revision++;
+          },
+          clickSelect() {
+            this.isOpen = !this.isOpen;
+          },
+          showContextMenu() {},
+        });
+        const branch = (key, label, symbol, fields) =>
+          treeNode(
+            key,
+            label,
+            symbol,
+            [{ uuid: "kasuga-fields-" + key, fields }],
+            state.rows,
+          );
+        const roleFields = (role) => [
+          field("role（与骨骼名称独立）", renamed.get(role) ?? role, (value) =>
+            renamed.set(role, value),
+          ),
+          field(
+            "绑定 Group（UUID；显式重绑）",
+            draft.role_bindings[role] ?? "",
+            (value) => {
+              draft.role_bindings[role] = value;
+            },
+            groupOptions(),
+          ),
+          buttonNode("在大纲选择 / 原生移动旋转", () => {
+            const group = groupList().find(
+              (g) => g.uuid === draft.role_bindings[role],
+            );
+            if (!group)
+              throw Error("ik.role_bindings." + role + ": missing UUID");
+            Modes.options.edit.select();
+            group.select();
+          }),
+        ];
+        const roleBranch = (key, label, role, symbol, fields) =>
+          branch(key, label, symbol, [
+            h("fieldset", [h("legend", label), ...roleFields(role), ...fields]),
+          ]);
+        const selected = new Set(selectedBones().map((g) => g.uuid));
+        const rows = (a?.chains || []).map((c) => {
+          const key = [...chainKeys].find(([, value]) => value === c)[0],
+            t = a.targets.find((target) => target.id === c.target_id);
+          const goal = groupList().find(
+            (g) => g.uuid === draft.role_bindings[t?.source_role],
+          );
+          const related = [
+            c.effector_role,
+            ...c.links.map((j) => j.role),
+            t?.source_role,
+          ].some((r) => selected.has(draft.role_bindings[r]));
+          const info =
+            c.links.length +
+            " 关节 · " +
+            (goal?.name || t?.id || c.target_id) +
+            (related ? " · 当前骨骼" : "");
+          const chainIcon = h(
+            "svg",
+            {
+              class: "kasuga-chain-icon",
+              attrs: { viewBox: "0 0 24 24", "aria-hidden": "true" },
+            },
+            [
+              h("path", {
+                attrs: {
+                  d: "M10 13a5 5 0 0 0 7.1 0l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7M14 11a5 5 0 0 0-7.1 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7",
+                  fill: "none",
+                  stroke: "currentColor",
+                  "stroke-width": 2,
+                  "stroke-linecap": "round",
+                },
+              }),
+            ],
+          );
+          const children = c.links.map((joint, i) => {
+            const vectors = {
+              X: [1, 0, 0],
+              nX: [-1, 0, 0],
+              Y: [0, 1, 0],
+              nY: [0, -1, 0],
+              Z: [0, 0, 1],
+              nZ: [0, 0, -1],
+            };
+            const axes = {
+              custom: { name: "任意向量", icon: "tune" },
+              ...Object.fromEntries(
+                Object.keys(vectors).map((k) => [
+                  k,
+                  {
+                    name: k.startsWith("n") ? "−" + k.slice(1) : "+" + k,
+                    icon: "arrow_forward",
+                  },
+                ]),
+              ),
+            };
+            const preset =
+              Object.keys(vectors).find(
+                (k) => JSON.stringify(vectors[k]) === JSON.stringify(joint.axis),
+              ) || "custom";
+            return roleBranch(
+              key + ":joint:" + i,
+              i + 1 + ". " + joint.role + " · HINGE",
+              joint.role,
+              "adjust",
+              [
+                field(
+                  "轴预设",
+                  preset,
+                  (value) => {
+                    if (value !== "custom") joint.axis = vectors[value].slice();
+                  },
+                  axes,
+                ),
+                vectorField(
+                  "axis（单位向量）",
+                  joint.axis,
+                  (value) => {
+                    joint.axis = value;
+                  },
+                  0.01,
+                ),
+                vectorField(
+                  "reference_direction（单位且与 axis 正交）",
+                  joint.reference_direction,
+                  (value) => {
+                    joint.reference_direction = value;
+                  },
+                  0.01,
+                ),
+                rotationField(
+                  "轴框架旋转 / °（XYZ）",
+                  joint.frame_orientation,
+                  (value) => {
+                    joint.frame_orientation = value;
+                  },
+                ),
+                field("min / °", joint.min, (value) => {
+                  joint.min = value;
+                }),
+                field("max / °", joint.max, (value) => {
+                  joint.max = value;
+                }),
+              ],
+            );
+          });
+          children.push(
+            roleBranch(
+              key + ":tip",
+              "tip · 独立末端",
+              c.effector_role,
+              "my_location",
+              [
+                vectorField(
+                  "TCP offset 位置 / px",
+                  c.effector_offset.position,
+                  (value) => {
+                    c.effector_offset.position = value;
+                  },
+                ),
+                rotationField(
+                  "TCP offset 旋转 / °（XYZ）",
+                  c.effector_offset.orientation,
+                  (value) => {
+                    c.effector_offset.orientation = value;
+                  },
+                ),
+              ],
+            ),
+          );
+          const labels = {
+            position_tolerance: "位置容差 / px",
+            orientation_tolerance: "朝向容差 / °",
+            max_rotation_step: "最大旋转步长 / °",
+            total_step_budget: "总计算预算",
+            iterations: "迭代次数",
+            damping: "阻尼",
+            max_translation_step: "最大平移步长 / px",
+            characteristic_length: "特征长度 / px",
+          };
+          children.push(
+            branch(key + ":solver", "求解器 · kasuga:dls", "settings", [
+              field(
+                "algorithm",
+                c.solver.algorithm,
+                (value) => {
+                  c.solver.algorithm = value;
+                },
+                { "kasuga:dls": { name: "kasuga:dls", icon: "settings" } },
+              ),
+              ...Object.entries(labels).map(([k, label]) =>
+                field(label, c.solver[k], (value) => {
+                  c.solver[k] = value;
+                }),
+              ),
+              ...c.solver.variable_scales.map((v, i) =>
+                field("关节 " + (i + 1) + " variable_scale", v, (value) => {
+                  c.solver.variable_scales.splice(i, 1, value);
+                }),
+              ),
+              field(
+                "seed_strategy",
+                c.solver.seed_strategy,
+                (value) => {
+                  c.solver.seed_strategy = value;
+                },
+                Object.fromEntries(
+                  ["current", "bind", "previous"].map((k) => [
+                    k,
+                    {
+                      name: k === "current" ? "current（推荐）" : k,
+                      icon: "history",
+                    },
+                  ]),
+                ),
+              ),
+            ]),
+          );
+          if (t)
+            children.push(
+              roleBranch(
+                key + ":target",
+                "目标 " +
+                  t.id +
+                  " · " +
+                  IK_MASK.filter((k) => t.mask[k]).join(" / "),
+                t.source_role,
+                "flag",
+                [
+                  field("目标 id", t.id, (value) => {
+                    a.chains.forEach((chain) => {
+                      if (chain.target_id === t.id) chain.target_id = value;
+                    });
+                    t.id = value;
+                  }),
+                  ...IK_MASK.map((k) =>
+                    field("mask." + k, t.mask[k], (value) => {
+                      t.mask[k] = value;
+                    }),
+                  ),
+                  field("position weight", t.weights.position, (value) => {
+                    t.weights.position = value;
+                  }),
+                  field("orientation weight", t.weights.orientation, (value) => {
+                    t.weights.orientation = value;
+                  }),
+                  vectorField(
+                    "source offset 位置 / px",
+                    t.source_offset.position,
+                    (value) => {
+                      t.source_offset.position = value;
+                    },
+                  ),
+                  rotationField(
+                    "source offset 旋转 / °（XYZ）",
+                    t.source_offset.orientation,
+                    (value) => {
+                      t.source_offset.orientation = value;
+                    },
+                  ),
+                ],
+              ),
+            );
+          children.push({
+            uuid: "kasuga-tools-" + key,
+            fields: [
+              h(
+                "p",
+                { class: "kasuga-hint" },
+                "HINGE / BIND · KEEP_LAST_VALID / COMPOSE；链顺序按实际父子关系校验，静态编辑姿态为 q=0。",
+              ),
+              buttonNode(
+                "删除 IK 链",
+                () => commitLibIk(removeIkChain(result(), c.id)),
+                "delete-lib-ik",
+              ),
+            ],
+          });
+          const node = treeNode(key, c.id, "chain", children, state.open);
+          node.chainId = c.id;
+          node.chainIcon = chainIcon;
+          node.secondary = h(
+            "span",
+            { class: "kasuga-ik-secondary", attrs: { title: info } },
+            info,
+          );
+          node.selected = state.selected === key;
+          node.selectOnly = () =>
+            this.changed(() => {
+              state.selected = key;
+            });
+          node.clickSelect = () => {
+            node.selectOnly();
+            node.isOpen = !node.isOpen;
+          };
+          node.onRename = change((value) => {
+            c.id = value;
+          });
+          return h(TreeItem, {
+            key,
+            props: {
+              node,
+              depth: 0,
+              options: { update_conditions: 1, width: configPanel?.width || 350 },
+            },
+          });
+        });
+        const list = h(
+          "ul",
+          {
+            class: "kasuga-ik-tree",
+            attrs: { "aria-label": "IK 链" },
+            style: {
+              "--indentation-offset": "16px",
+              "--color-scope": "transparent",
+            },
+          },
+          rows,
+        );
+        const heading = h("h3", "lib IK · DLS 六关节");
+        if (!draft)
+          return h("section", { class: "kasuga-lib-ik" }, [
+            heading,
+            buttonNode("新建 lib IK 链…", () => createLibIk(), "create-lib-ik"),
+            list,
+            h(
+              "p",
+              { class: "kasuga-hint" },
+              "标定静态 bind 姿态，选择六个连续关节及独立 tip；目标使用空 Group 的原生移动/旋转工具。",
+            ),
+          ]);
+        const form = h(
+          "form",
+          {
+            attrs: { "aria-label": "lib IK 资产编辑" },
+            on: {
+              submit: (event) => {
+                event.preventDefault();
+                this.act(() => {
+                  const next = result(),
+                    savedState = nextState();
+                  commitLibIk(next);
+                  ikTreeState.set(project, savedState);
+                  refreshConfig(true);
+                });
+              },
+            },
+          },
+          [
+            list,
+            h(
+              "p",
+              {
+                ref: "status",
+                class: "kasuga-status",
+                attrs: { tabindex: -1, role: "status" },
+              },
+              this.status,
+            ),
+            h(
+              "button",
+              { attrs: { type: "submit", "data-action": "apply-lib-ik" } },
+              "校验并应用 lib IK",
+            ),
+            buttonNode("放弃修改", () => refreshConfig(true), "reset-lib-ik"),
+          ],
+        );
+        return h("section", { class: "kasuga-lib-ik" }, [
+          heading,
+          buttonNode("添加 IK 链", () => createLibIk(result()), "create-lib-ik"),
+          form,
+          h(
+            "p",
+            { class: "kasuga-hint" },
+            "保存并导出 bbmodel；本阶段不提供六维 DLS 视窗求解预览。",
+          ),
+          h("div", { class: "kasuga-row" }, [
+            buttonNode("自动同步设置", configureSync),
+            buttonNode("立即同步", () => syncToGame(Project)),
+          ]),
+        ]);
+      },
+    });
+    libIkVue.$mount(container);
+    return !!existing;
   }
   function refreshConfig(force = false) {
     if (!configPanel || !Project) return;
@@ -1410,6 +2088,7 @@
     selectionKey = key;
     panelState = { bones: bones.map((b) => b.uuid), values: {}, fields: {} };
     const root = configPanel.node;
+    destroyLibIkUI();
     root.replaceChildren();
     const tabs = element("div", { className: "kasuga-row" });
     button("IK 配置", () => enterConfigMode("ik"), tabs, "ik-mode");
@@ -1569,22 +2248,7 @@
         row.append(select);
         button("点选骨骼", () => beginBonePick(key), row, `pick-${key}`);
       } else if (type === "vector") {
-        const vectorRow = element("div", { className: "kasuga-row" });
-        value.forEach((v, i) => {
-          const input = element("input", {
-            type: "number",
-            value: String(v),
-            step: "any",
-            title: ["X", "Y", "Z"][i],
-          });
-          input.oninput = () => {
-            const next = panelState.values[key].slice();
-            next[i] = input.valueAsNumber;
-            mark(next);
-          };
-          vectorRow.append(input);
-        });
-        row.append(vectorRow);
+        nativeVectorInput(row, label, value, mark);
       } else if (type === "select") {
         const select = element("select");
         for (const [v, name] of Object.entries(options))
@@ -2423,16 +3087,18 @@
       #panel_kasuga_components .kasuga-quick button {flex:1;min-height:32px;color:var(--color-accent)}
       #panel_kasuga_components select {max-width:100%;margin-right:5px}
       #panel_kasuga_components .kasuga-apply {position:sticky;bottom:0;background:var(--color-back);padding:6px 0}
-      #panel_kasuga_components .kasuga-lib-ik fieldset {min-width:0;margin:8px 0;padding:8px;border:1px solid var(--color-border)}
-      #panel_kasuga_components .kasuga-lib-ik legend {font-size:12px;padding:0 4px}
-      #panel_kasuga_components .kasuga-lib-ik input:not([type=checkbox]), #panel_kasuga_components .kasuga-lib-ik select {width:100%;min-width:0}
-      #panel_kasuga_components .kasuga-lib-ik input[type=checkbox] + label {display:inline;margin-left:5px}
-      #panel_kasuga_components .kasuga-ik-vector {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
+      #panel_kasuga_components .kasuga-chain-icon {width:20px;height:20px;flex:0 0 20px;margin-top:2px}
+      #panel_kasuga_components .kasuga-ik-secondary {color:var(--color-subtle_text);font-size:11px;max-width:55%;overflow:hidden;text-overflow:ellipsis}
+      #panel_kasuga_components .kasuga-ik-fields {margin-left:calc(var(--indentation) * var(--indentation-offset));min-width:0}
+      #panel_kasuga_components .kasuga-ik-fields fieldset {border:0;padding:0;margin:0;min-width:0}
+      #panel_kasuga_components .kasuga-ik-fields > fieldset > legend {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
       .kasuga-particle-palette .sp-palette {width:188px;overflow:visible;display:grid;grid-template-columns:repeat(6,28px);gap:2px}
       .kasuga-particle-palette .sp-palette-row {display:flex;clear:both}
       .kasuga-particle-palette .sp-thumb-el {position:relative;flex:none;float:none}
     `);
     configDisposers.push(() => style.delete());
+    const outlinerStyle = Blockbench.addCSS(nativeIkOutlinerCss());
+    configDisposers.push(() => outlinerStyle.delete());
     const tool = new Tool("kasuga_config_tool", {
       name: "Kasuga 骨骼配置",
       icon: "account_tree",
@@ -3326,6 +3992,7 @@
         editLight,
         enterConfigMode,
         refreshConfig,
+        createLibIk, commitLibIk, renderLibIk,
         beginBonePick,
         commitConfig,
         syncToGame,
@@ -3344,6 +4011,7 @@
       };
     },
     onunload() {
+      destroyLibIkUI();
       lightDialog?.hide();
       lightDialog?.delete();
       lightDialog = null;

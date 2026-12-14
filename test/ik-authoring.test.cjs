@@ -7,12 +7,15 @@ const copy = value => JSON.parse(JSON.stringify(value));
 const roles = ["j1", "j2", "j3", "j4", "j5", "j6", "tip", "goal"];
 // Minimal DOM boundary for form events; no layout/Blockbench claims are made here.
 class Node {
-  constructor(tag) { this.tagName = tag; this.children = []; this.dataset = {}; this.attributes = {}; }
+  constructor(tag) { this.tagName = tag; this.children = []; this.dataset = {}; this.attributes = {};
+    this.style = { setProperty: (key, value) => { this.style[key] = value; } }; }
   append(...children) { children.forEach(child => { if (typeof child === "object") child.parentNode = this; this.children.push(child); }); }
   setAttribute(key, value) { this.attributes[key] = value; }
   removeAttribute(key) { delete this.attributes[key]; }
+  querySelector(tag) { return this.querySelectorAll(tag)[0]; }
+  contains(node) { return this.children.includes(node) || this.children.some(child => child.contains?.(node)); }
   querySelectorAll(tag) { return this.children.flatMap(child => typeof child !== "object" ? [] :
-    [...(child.tagName === tag ? [child] : []), ...child.querySelectorAll(tag)]); }
+    [...((tag.startsWith(".") ? (child.className || "").split(" ").includes(tag.slice(1)) : child.tagName === tag) ? [child] : []), ...child.querySelectorAll(tag)]); }
   dispatchEvent(event) { this.oninput?.(event); }
   focus() { this.focused = true; }
   get lastElementChild() { return this.children.at(-1); }
@@ -49,20 +52,97 @@ function host(groups, metadata = {}) {
     show() { return this; }
     hide() {}
   }
+  // A component boundary shim: native widget behavior is verified in the real host.
+  class Vue {
+    static component() { return {options:{template:"native-tree-boundary"}}; }
+    static compile() { return {staticRenderFns:[],render(h) {
+      const node=this.node;
+      return h("li",{staticClass:"outliner_node",class:{parent_li:!!node.children?.length},attrs:{id:node.uuid},style:{"--indentation":this.depth}},[
+        h("div",{staticClass:"outliner_object",class:{selected:node.selected},on:{click:()=>node.clickSelect(),contextmenu:()=>node.showContextMenu()}},[
+          h("i",{staticClass:"icon-open-state fa",class:node.isOpen ? "fa-angle-down":"fa-angle-right",on:{click:()=>{node.isOpen=!node.isOpen}}}),
+          h("dynamic-icon",{props:{icon:node.icon}}),h("input",{staticClass:"cube_name tab_target",attrs:{disabled:true},domProps:{value:node.name},on:{input:event=>{node.name=event.target.value}}}),
+        ]),
+        h("ul",{attrs:{hidden:!node.isOpen}},(node.children || []).map(child=>h(this.$options.components["vue-tree-item"],{props:{node:child,depth:this.depth+1,options:this.options}}))),
+      ]);
+    }}; }
+    constructor(options) {
+      this.options = options; Object.assign(this, options.data()); this.$refs = {};
+      for (const [name,method] of Object.entries(options.methods || {})) this[name] = method.bind(this);
+    }
+    $nextTick(fn) { fn(); }
+    $destroy() {}
+    $mount(container) {
+      const classes = value => typeof value === "string" ? value : Array.isArray(value) ? value.map(classes).filter(Boolean).join(" ")
+        : Object.keys(value || {}).filter(key => value[key]).join(" ");
+      const h = (tag,data,children) => {
+        if (Array.isArray(data) || typeof data === "string" || typeof data === "number") { children = data; data = {}; }
+        data ||= {};
+        if(typeof tag === "object") {
+          const instance = {...data.props,$options:tag};
+          const node=tag.render.call(instance,h);
+          const apply = child => {
+            if(child.data?.staticClass || child.data?.class) child.className = classes([child.data?.staticClass,child.data?.class]);
+            for(const [key,value] of Object.entries(child.data?.attrs || {})) {
+              child.setAttribute(key,value);if(key.startsWith("data-"))child.dataset[key.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]=value;
+              else child[key]=value;
+            }
+            if(!["numeric-input","select-input"].includes(child.tag))for(const [key,fn] of Object.entries(child.data?.on || {}))child["on"+key]=event=>fn(event || {target:child});
+            child.children.forEach(apply);
+          };apply(node);return node;
+        }
+        let node;
+        if (tag === "numeric-input") {
+          const control = new context.Interface.CustomElements.NumericInput("", {...data.props,onChange:data.on.input});
+          node = control.node;
+        } else if (tag === "select-input") {
+          node = Object.assign(new Node("div"),{className:"bb-select",value:data.props.value});
+          node.oninput = () => data.on.input(node.value);
+        } else if (tag === "dynamic-icon") node = Object.assign(new Node("i"),{textContent:data.props.icon});
+        else node = new Node(tag);
+        node.data = data; node.tag = tag;
+        if (tag === "dynamic-icon") node.componentOptions = {tag};
+        if (data.staticClass || data.class) node.className = classes([data.staticClass,data.class]);
+        for (const [key,value] of Object.entries(data.attrs || {})) {
+          node.setAttribute(key,value); if (key.startsWith("data-")) node.dataset[key.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())] = value;
+          else node[key === "for" ? "htmlFor" : key] = value;
+        }
+        Object.assign(node,data.domProps || {});
+        for(const [key,value] of Object.entries(data.style || {})) node.style.setProperty(key,value);
+        if (!["numeric-input","select-input"].includes(tag)) for(const [key,fn] of Object.entries(data.on || {})) node["on"+key] = event => fn(event || {target:node});
+        if (typeof children === "string") node.textContent = children;
+        else if (Array.isArray(children)) node.append(...children.flat().filter(Boolean));
+        if (data.ref) this.$refs[data.ref] = node;
+        return node;
+      };
+      this.$el = this.options.render.call(this,h);container.append(this.$el);this.options.mounted?.call(this);return this;
+    }
+  }
   const context = vm.createContext({ Group, Locator: { all: [] },
+    Vue,
     Plugin: { register() {} }, Project: { kasuga_metadata: copy(metadata) },
-    Canvas: { updateAll() {} }, Blockbench: { showMessageBox: value => errors.push(value.message) },
+    Canvas: { updateAll() {} }, Blockbench: { showMessageBox: value => errors.push(value.message), getIconNode: name => Object.assign(new Node("i"), {textContent: name}) },
     console: { error() {} },
     Dialog, guid: () => "30000000-0000-4000-8000-000000000001",
     Undo: { initEdit: aspects => edits.push(aspects), finishEdit() {} },
-    document: { createElement: tag => new Node(tag), createTextNode: text => new Node("text") },
+    document: { createElement: tag => new Node(tag), createElementNS: (_, tag) => new Node(tag), createTextNode: text => new Node("text") },
+    Interface: { CustomElements: { NumericInput: class {
+      constructor(id, options) {
+        this.node = Object.assign(new Node("div"), {className: "numeric_input"});
+        this.input = Object.assign(new Node("input"), {id, value: String(options.value)});
+        this.input.oninput = () => options.onChange(Number(this.input.value));
+        this.slider = Object.assign(new Node("div"), {className: "numeric_input_slider"});
+        this.node.append(this.input, this.slider);
+      }
+      get value() { return Number(this.input.value); }
+      set value(next) { this.input.value = String(next); }
+    } } },
     Event: class { constructor(type) { this.type = type; } },
   });
   const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
   // Expose the actual host adapters without installing the unrelated editor GUI.
   vm.runInContext(source.replace('  Plugin.register("kasuga_model_components", {',
-    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk};\n  Plugin.register("kasuga_model_components", {'), context);
-  return { api: context.hostApi, project: context.Project, groups: Group.all, errors, edits, dialogs };
+    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, nativeIkOutlinerCss};\n  Plugin.register("kasuga_model_components", {'), context);
+  return { api: context.hostApi, project: context.Project, groups: Group.all, errors, edits, dialogs, document: context.document };
 }
 
 test("lib IK schema generates complete six-hinge degree/pixel DLS settings independently", () => {
@@ -253,7 +333,7 @@ test("authoring form commits independent role, axis, limit, offset, mask and sol
   const form = root.querySelectorAll("form")[0];
   const row = root.querySelectorAll("fieldset").find(n => n.children[0].textContent === "1. j1 · HINGE");
   const control = (parent, label, tag = "input") => parent.querySelectorAll("label").find(n => n.textContent === label)
-    .parentNode.children.find(n => n.tagName === tag);
+    .parentNode.querySelectorAll(tag === "select" ? ".bb-select" : tag)[0];
   const edit = (node, value) => { node.value = value; node.oninput(); };
   edit(control(row, "role（与骨骼名称独立）"), "shoulder");
   edit(control(row, "轴预设", "select"), "X");
@@ -278,4 +358,138 @@ test("authoring form commits independent role, axis, limit, offset, mask and sol
   assert.equal(result.role_bindings.j1, undefined);
   assert.deepEqual(copy(result.asset.chains[0].effector_offset), f.asset.chains[0].effector_offset);
   assert.equal(f.groups[0].kasuga_bone.ik_role, "shoulder");
+});
+
+function secondSkeleton() {
+  const groups = fixture().groups;
+  groups.forEach(g => { g.uuid = g.uuid.replace(/^1/, "2"); g.name += "_second"; });
+  return groups;
+}
+const describe = g => ({id: g.uuid, name: g.name, ik_role: g.kasuga_bone?.ik_role});
+const chainRows = root => root.querySelectorAll("li").filter(n => n.className.includes("kasuga-ik-chain"));
+
+test("multi-chain append unions roles and exact UUID bindings without stealing names", () => {
+  const f = fixture(), second = secondSkeleton(), groups = [...f.groups, ...second];
+  const next = core.appendIkChain(f.ik, second.slice(0, 7).map(describe), describe(second[7]), "second");
+  assert.equal(f.ik.asset.chains.length, 1);
+  assert.equal(next.asset.chains.length, 2);
+  assert.equal(next.asset.targets.length, 2);
+  assert.deepEqual(next.asset.roles.slice(8), roles.map(r => r + "_2"));
+  assert.deepEqual(Object.keys(next.role_bindings).sort(), next.asset.roles.slice().sort());
+  core.hydrateIk(next, groups);
+  assert.deepEqual(core.captureIk(next.asset, groups), next);
+  assert.equal(core.validateIk(next, groups.map(g => ({...describe(g), parent: g.parent?.uuid ?? null, components: {}}))), next);
+  assert.throws(() => core.appendIkChain(next, second.slice(0,7).map(describe), describe(second[7]), "arm"), /duplicate chain/);
+});
+
+test("delete-chain reclaims unreferenced targets, roles, bindings and Group role tags", () => {
+  const f = fixture(), second = secondSkeleton(), h = host([...f.groups, ...second], {ik: f.ik});
+  const next = core.appendIkChain(f.ik, second.slice(0,7).map(describe), describe(second[7]), "second");
+  h.api.commitLibIk(next);
+  h.api.commitLibIk(core.removeIkChain(next, "arm"));
+  const captured = copy(h.api.capture().ik);
+  assert.deepEqual(captured.asset.roles, roles.map(r => r + "_2"));
+  assert.deepEqual(Object.keys(captured.role_bindings).sort(), captured.asset.roles.slice().sort());
+  assert.equal(captured.asset.targets.length, 1);
+  assert.ok(f.groups.every(g => g.kasuga_bone.ik_role === undefined));
+  assert.ok(second.every(g => g.kasuga_bone.ik_role));
+  h.api.commitLibIk(core.removeIkChain(captured, "second"));
+  assert.equal(h.project.kasuga_metadata.ik, undefined);
+  assert.equal(h.api.capture().ik, undefined);
+  assert.ok(h.groups.every(g => g.kasuga_bone.ik_role === undefined));
+  assert.equal(h.edits.length, 3);
+});
+
+test("third chain survives removing the middle chain with an exact role union", () => {
+  const f=fixture(),second=secondSkeleton(),third=fixture().groups;
+  third.forEach(g=>{g.uuid=g.uuid.replace(/^1/,"4");g.name+="_third"});
+  const two=core.appendIkChain(f.ik,second.slice(0,7).map(describe),describe(second[7]),"second");
+  const three=core.appendIkChain(two,third.slice(0,7).map(describe),describe(third[7]),"third");
+  const groups=[...f.groups,...second,...third];core.hydrateIk(three,groups);
+  assert.equal(three.asset.chains.length,3);assert.equal(three.asset.roles.length,24);
+  const removed=core.removeIkChain(three,"second");core.hydrateIk(removed,groups);
+  assert.deepEqual(removed.asset.chains.map(c=>c.id),["arm","third"]);
+  assert.deepEqual(removed.asset.roles,[...roles,...roles.map(r=>r+"_3")]);
+  assert.deepEqual(Object.keys(removed.role_bindings).sort(),removed.asset.roles.slice().sort());
+  assert.deepEqual(core.captureIk(removed.asset,groups),removed);
+  assert.ok(second.every(g=>g.kasuga_bone.ik_role===undefined));
+});
+
+test("shared goal bindings survive deletion and shared driven joints remain forbidden", () => {
+  const f = fixture(), second = secondSkeleton().slice(0,7), groups = [...f.groups, ...second];
+  const next = core.appendIkChain(f.ik, second.map(describe), describe(f.groups[7]), "second");
+  core.hydrateIk(next, groups);
+  const removed = core.removeIkChain(next, "arm");
+  assert.equal(removed.role_bindings.goal, f.groups[7].uuid);
+  assert.equal(removed.asset.targets[0].source_role, "goal");
+  core.hydrateIk(removed, groups);
+  assert.deepEqual(core.captureIk(removed.asset, groups), removed);
+  const shared = core.appendIkChain(f.ik, f.groups.slice(0,7).map(describe), describe(f.groups[7]), "bad");
+  assert.throws(() => core.hydrateIk(shared, fixture().groups), /driven role shared/);
+});
+
+test("empty and multi-chain panels build the native tree and expand only the appended chain", () => {
+  const f = fixture(), second = secondSkeleton().slice(0,7), h = host([...f.groups, ...second]);
+  h.groups.forEach(g => { g.kasuga_bone = {}; });
+  const empty = new Node("section");
+  assert.equal(h.api.renderLibIk(empty), false);
+  assert.equal(chainRows(empty).length, 0);
+  assert.equal(empty.querySelectorAll("button").filter(n => n.dataset.action === "create-lib-ik").length, 1);
+  h.api.createLibIk(); h.dialogs.at(-1).onConfirm({id:"arm", base:f.groups[0].uuid, tip:f.groups[6].uuid, goal:f.groups[7].uuid});
+  h.api.createLibIk(); h.dialogs.at(-1).onConfirm({id:"second", base:second[0].uuid, tip:second[6].uuid, goal:""});
+  assert.deepEqual(h.errors, []);
+  const root = new Node("section"); assert.equal(h.api.renderLibIk(root), true);
+  const rows = chainRows(root); assert.equal(rows.length, 2);
+  assert.equal(rows[0].children[1].hidden, true); assert.equal(rows[1].children[1].hidden, false);
+  assert.equal(rows[1].children[0].children[1].tagName, "svg");
+  assert.equal(rows[1].children[1].children.filter(n => n.className.includes("outliner_node")).length, 9);
+  assert.equal(rows[1].children[1].children[0].style["--indentation"], 1);
+  assert.equal(h.edits.length, 2);
+  assert.equal(h.api.capture().ik.asset.chains.length, 2);
+});
+
+test("native coordinate edits capture positions and quaternion rotations exactly", () => {
+  const f = fixture(), h = host(f.groups, {ik:f.ik}), root = new Node("section"); h.api.renderLibIk(root);
+  const editVector = (label, values) => {
+    const row = root.querySelectorAll("fieldset").find(n => n.children[0].textContent === label);
+    assert.equal(row.children[1].className, "dialog_vector_group kasuga-coordinate");
+    const inputs = row.querySelectorAll("input"); assert.equal(inputs.length, 3);
+    assert.equal(row.querySelectorAll("div").filter(n => n.className === "numeric_input_slider").length, 3);
+    inputs.forEach((input,i) => { input.value = String(values[i]); input.oninput(); });
+  };
+  editVector("axis（单位向量）", [0,0,1]);
+  editVector("reference_direction（单位且与 axis 正交）", [1,0,0]);
+  editVector("轴框架旋转 / °（XYZ）", [10,20,30]);
+  editVector("TCP offset 位置 / px", [4,5,6]); editVector("TCP offset 旋转 / °（XYZ）", [15,25,35]);
+  editVector("source offset 位置 / px", [-2,3,4]); editVector("source offset 旋转 / °（XYZ）", [-10,30,45]);
+  root.querySelector("form").onsubmit({preventDefault(){}});
+  const captured = copy(h.api.capture().ik), c = captured.asset.chains[0], t = captured.asset.targets[0];
+  assert.deepEqual(c.links[0].axis, [0,0,1]); assert.deepEqual(c.links[0].reference_direction, [1,0,0]);
+  assert.deepEqual(c.links[0].frame_orientation, core.quaternionFromDegrees([10,20,30]));
+  assert.deepEqual(c.effector_offset.position, [4,5,6]); assert.deepEqual(c.effector_offset.orientation, core.quaternionFromDegrees([15,25,35]));
+  assert.deepEqual(t.source_offset.position, [-2,3,4]); assert.deepEqual(t.source_offset.orientation, core.quaternionFromDegrees([-10,30,45]));
+});
+
+test("multi-chain bbmodel exports retain both native backups and hydrate by UUID", () => {
+  const f = fixture(), second = secondSkeleton(), groups = [...f.groups,...second], h = host(groups, {ik:f.ik});
+  h.api.commitLibIk(core.appendIkChain(f.ik, second.slice(0,7).map(describe), describe(second[7]), "second"));
+  const model = {elements:[], unhandled_root_fields:{vendor:42}}; h.api.exportModel("bbmodel", {model});
+  const saved = copy(model); assert.deepEqual(saved.kasuga_lib, saved.unhandled_root_fields.kasuga_lib);
+  assert.equal(core.validate(saved.kasuga_lib), saved.kasuga_lib);
+  const fresh = host(groups.map(g => ({...g,kasuga_bone:{}})));
+  fresh.api.hydrate(core.readExtension(saved,"bbmodel"),"bbmodel"); assert.deepEqual(fresh.errors,[]);
+  assert.deepEqual(copy(fresh.api.capture().ik), saved.kasuga_lib.ik);
+});
+
+test("outliner reuses scoped host CSS through imports and layers with nested CSSStyleRules", () => {
+  const h = host(fixture().groups);
+  const imported = {cssRules:[{selectorText:"#cubes_list ul",cssRules:[],cssText:"#cubes_list ul { position: relative; }"},
+    {selectorText:"#cubes_list .outliner_line_guide",cssRules:[],cssText:"#cubes_list .outliner_line_guide { border-color: var(--color-guidelines); }"},
+    {selectorText:".outliner_object",cssRules:[],cssText:".outliner_object { height: 28px; }"}]};
+  const restricted = {get cssRules() {throw Error("Cross-origin stylesheet");}};
+  h.document.styleSheets = [{cssRules:[{cssRules:[{styleSheet:imported}]}]},restricted];
+  const copied = h.api.nativeIkOutlinerCss();
+  assert.match(copied,/\.kasuga-ik-tree ul \{ position: relative;/);
+  assert.match(copied,/\.kasuga-ik-tree \.outliner_line_guide.*var\(--color-guidelines\)/);
+  assert.doesNotMatch(copied,/#cubes_list|\.outliner_object/);
 });
