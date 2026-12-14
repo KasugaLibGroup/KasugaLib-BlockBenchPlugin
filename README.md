@@ -91,6 +91,24 @@ NODE_PATH=/path/to/playwright/node_modules \
 npm run test:host
 ```
 
+插件热重载与自取证据（Node.js 20+、系统 Chrome；Playwright 安装在仓库外）：
+
+```sh
+npm install --prefix "$HOME/tools/pw" playwright
+NODE_PATH="$HOME/tools/pw/node_modules" npm run host:watch
+NODE_PATH="$HOME/tools/pw/node_modules" npm run host:watch -- --once
+```
+
+默认访问 `http://127.0.0.1:8794/`：已有服务时复用；否则从本仓库/祖先目录或主 checkout 的祖先目录发现 `srcRef/Blockbench`，复制到系统临时目录，执行 `npm install --no-audit --no-fund`（跳过 Electron 二进制下载）与 `npm run serve -- --port 8794 --host 127.0.0.1`。找不到参考源码时，在临时目录浅克隆官方 Blockbench；可用 `BLOCKBENCH_SOURCE=/path/to/Blockbench` 指定本地源码。参考目录始终只读，依赖和构建文件只写入临时副本。首次启动需要网络；准备过程及安装错误保存在 `build/reports/host-watch/host.log`。
+
+如需独立运行服务，把 Blockbench 复制到临时目录后在副本中执行 `npm install` 和 `npm run serve -- --port 8794`，再运行上面的热重载命令；`BLOCKBENCH_URL=http://127.0.0.1:8794/` 可指定已有宿主。脚本默认 headless；`HEADED=1` 显示窗口，`CHROME_PATH=/path/to/chrome` 指定 Chrome，其他平台不指定时使用 Playwright 自带 Chromium（需在外部 Playwright 安装处执行 `npx playwright install chromium`）。`KASUGA_HOST_MODEL` 可指定其他 bbmodel，默认打开 `examples/ik-six-hinge.bbmodel`。
+
+保存 `kasuga_model_components.js` 后，脚本合并 300 ms 内的文件事件，在同一浏览器页面调用 `unload()`、清理 `Plugins.all`/`Plugins.registered`、重新注入，再打开内存中捕获的当前模型并展开 IK 面板；网页宿主禁用文件插件的 `reload()`。语法错误会在卸载前拦截，修正后再次保存即可继续。`build/reports/host-watch/` 中的 `console.log`、`screenshot.png`、`state.json` 始终指向最近一轮，`000-initial/`、`001-reload/` 等目录保留每轮证据，`session-console.log` 保留整次会话。状态包含项目名、IK Group 数/role、面板标题/可见性/DOM 数、插件实例/总数、异常与页面会话标记；`ok` 检查面板、注册、页面连续性和 pageerror，远程资源 console error 单独记录。
+
+`--once` 只注入、截图和检查一次，检查失败以非零状态退出；`Ctrl+C` 结束监控时关闭浏览器、停止自己启动的 Blockbench 进程树并删除临时副本，复用的服务由其启动者管理。headless 下 WebGL/GPU 行为取决于 Chrome 与系统，截图不等于游戏运行验收；面板默认等待 350 ms（`KASUGA_HOST_SETTLE_MS` 可调整）。重开模型会重置 Undo 和选中状态；这条回路用于调试隔离模型，不连接游戏或自动同步目录。
+
+本机长驻验证、两次热重载截图与环境限制见 [热重载调试实测报告](doc/host-watch-report.md)；系统 Chrome 若在后台被退出，可将 `CHROME_PATH` 指向独立的 Playwright Chromium 或 `chrome-headless-shell`（headless shell 只支持无窗口运行）。重新执行脚本会覆盖同名轮次目录，需保留多次会话时设置不同的 `KASUGA_HOST_OUTPUT`。
+
 光源放置、调色、原生移动 Undo/Redo、复制、bbmodel 往返及预览清理：
 
 ```sh
