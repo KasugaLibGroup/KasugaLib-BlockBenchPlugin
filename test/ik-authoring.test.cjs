@@ -7,11 +7,14 @@ const copy = value => JSON.parse(JSON.stringify(value));
 const roles = ["j1", "j2", "j3", "j4", "j5", "j6", "tip", "goal"];
 // Minimal DOM boundary for form events; no layout/Blockbench claims are made here.
 class Node {
+  static all = [];
   constructor(tag) { this.tagName = tag; this.children = []; this.dataset = {}; this.attributes = {};
-    this.style = { setProperty: (key, value) => { this.style[key] = value; } }; }
+    this.style = { setProperty: (key, value) => { this.style[key] = value; } }; Node.all.push(this); }
   append(...children) { children.forEach(child => { if (typeof child === "object") child.parentNode = this; this.children.push(child); }); }
   setAttribute(key, value) { this.attributes[key] = value; }
   removeAttribute(key) { delete this.attributes[key]; }
+  remove() { const parent=this.parentNode;if(parent){const i=parent.children.indexOf(this);if(i>=0)parent.children.splice(i,1)}this.parentNode=undefined; }
+  after(...nodes) { const parent=this.parentNode,i=parent.children.indexOf(this);nodes.forEach(node=>{node.parentNode=parent});parent.children.splice(i+1,0,...nodes); }
   querySelector(tag) { return this.querySelectorAll(tag)[0]; }
   contains(node) { return this.children.includes(node) || this.children.some(child => child.contains?.(node)); }
   querySelectorAll(tag) { return this.children.flatMap(child => typeof child !== "object" ? [] :
@@ -39,6 +42,24 @@ function fixture() {
   return { groups, asset, ik, data: { version: 1, bones, emitters: [], lights: [], bindings: [], ik } };
 }
 function host(groups, metadata = {}) {
+  const BarItems={},Toolbars={};
+  class NumSlider {
+    constructor(id,options) {
+      this.id=id;this.get=options.get;this.change=options.change;this.onBefore=options.onBefore;this.onAfter=options.onAfter;
+      this.node=Object.assign(new Node("div"),{className:"tool wide widget nslide_tool is_colored"});this.node.setAttribute("toolbar_item",id);
+      this.node.style.setProperty("--corner-color","var(--color-axis-"+options.color+")");
+      this.input=Object.assign(new Node("div"),{className:"nslide"});this.input.oninput=()=>this.change(()=>Number(this.input.value));this.node.append(this.input);BarItems[id]=this;
+    }
+    update(){this.value=this.get();this.input.value=this.input.textContent=String(this.value)}
+    setWidth(width){this.width=width}
+    delete(){delete BarItems[this.id]}
+  }
+  class Toolbar {
+    constructor(options){Object.assign(this,options);this.node=Object.assign(new Node("div"),{className:"toolbar"});this.content=Object.assign(new Node("div"),{className:"content"});this.node.append(this.content);this.children.forEach(s=>this.content.append(s.node));Toolbars[this.id]=this}
+    update(){this.children.forEach(slider=>slider.update())}
+    remove(slider){this.children=this.children.filter(s=>s!==slider)}
+  }
+  const panel={toolbars:[],addToolbar(toolbar,anchorId){const anchor=Node.all.findLast(n=>n.attributes.toolbar_id===anchorId && n.parentNode);toolbar.label_node=Object.assign(new Node("p"),{className:"panel_toolbar_label",textContent:toolbar.name});anchor.after(toolbar.label_node,toolbar.node);this.toolbars.push(toolbar)}};
   class Group {
     constructor(data, uuid) { Object.assign(this, data, { uuid, children: [], rotation: data.rotation || [0, 0, 0], kasuga_bone: {}, kasuga_components: {} }); }
     init() { Group.all.push(this); return this; }
@@ -67,10 +88,11 @@ function host(groups, metadata = {}) {
     }}; }
     constructor(options) {
       this.options = options; Object.assign(this, options.data()); this.$refs = {};
+      this.childComponents=[];
       for (const [name,method] of Object.entries(options.methods || {})) this[name] = method.bind(this);
     }
     $nextTick(fn) { fn(); }
-    $destroy() {}
+    $destroy() {this.childComponents.forEach(child=>child.$options.beforeDestroy?.call(child))}
     $mount(container) {
       const classes = value => typeof value === "string" ? value : Array.isArray(value) ? value.map(classes).filter(Boolean).join(" ")
         : Object.keys(value || {}).filter(key => value[key]).join(" ");
@@ -78,8 +100,10 @@ function host(groups, metadata = {}) {
         if (Array.isArray(data) || typeof data === "string" || typeof data === "number") { children = data; data = {}; }
         data ||= {};
         if(typeof tag === "object") {
-          const instance = {...data.props,$options:tag};
+          const instance = {...data.props,$options:tag,$emit:(event,value)=>data.on?.[event]?.(value)};
+          if(tag.mounted){instance.panel ||= panel;this.childComponents.push(instance)}
           const node=tag.render.call(instance,h);
+          instance.$el=node;tag.mounted?.call(instance);
           const apply = child => {
             if(child.data?.staticClass || child.data?.class) child.className = classes([child.data?.staticClass,child.data?.class]);
             for(const [key,value] of Object.entries(child.data?.attrs || {})) {
@@ -118,12 +142,12 @@ function host(groups, metadata = {}) {
     }
   }
   const context = vm.createContext({ Group, Locator: { all: [] },
-    Vue,
+    Vue,NumSlider,Toolbar,BarItems,Toolbars,
     Plugin: { register() {} }, Project: { kasuga_metadata: copy(metadata) },
     Canvas: { updateAll() {} }, Blockbench: { showMessageBox: value => errors.push(value.message), getIconNode: name => Object.assign(new Node("i"), {textContent: name}) },
     console: { error() {} },
     Dialog, guid: () => "30000000-0000-4000-8000-000000000001",
-    Undo: { initEdit: aspects => edits.push(aspects), finishEdit() {} },
+    Undo: { initEdit: aspects => edits.push(aspects), finishEdit() {},cancelEdit(){} },
     document: { createElement: tag => new Node(tag), createElementNS: (_, tag) => new Node(tag), createTextNode: text => new Node("text") },
     Interface: { CustomElements: { NumericInput: class {
       constructor(id, options) {
@@ -141,8 +165,8 @@ function host(groups, metadata = {}) {
   const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
   // Expose the actual host adapters without installing the unrelated editor GUI.
   vm.runInContext(source.replace('  Plugin.register("kasuga_model_components", {',
-    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, nativeIkOutlinerCss};\n  Plugin.register("kasuga_model_components", {'), context);
-  return { api: context.hostApi, project: context.Project, groups: Group.all, errors, edits, dialogs, document: context.document };
+    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars};\n  Plugin.register("kasuga_model_components", {'), context);
+  return { api: context.hostApi, project: context.Project, groups: Group.all, errors, edits, dialogs, document: context.document,BarItems,Toolbars,panel };
 }
 
 test("lib IK schema generates complete six-hinge degree/pixel DLS settings independently", () => {
@@ -337,8 +361,8 @@ test("authoring form commits independent role, axis, limit, offset, mask and sol
   const edit = (node, value) => { node.value = value; node.oninput(); };
   edit(control(row, "role（与骨骼名称独立）"), "shoulder");
   edit(control(row, "轴预设", "select"), "X");
-  const reference = row.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("reference_direction"));
-  const referenceInputs = reference.querySelectorAll("input");
+  const reference = row.querySelectorAll("div").find(n => n.dataset.coordinateLabel?.startsWith("reference_direction"));
+  const referenceInputs = reference.querySelectorAll(".nslide");
   edit(referenceInputs[0], "0"); edit(referenceInputs[1], "1");
   edit(control(row, "min / °"), "-30"); edit(control(row, "max / °"), "60");
   edit(control(root, "阻尼"), "0.25");
@@ -451,10 +475,11 @@ test("empty and multi-chain panels build the native tree and expand only the app
 test("native coordinate edits capture positions and quaternion rotations exactly", () => {
   const f = fixture(), h = host(f.groups, {ik:f.ik}), root = new Node("section"); h.api.renderLibIk(root);
   const editVector = (label, values) => {
-    const row = root.querySelectorAll("fieldset").find(n => n.children[0].textContent === label);
-    assert.equal(row.children[1].className, "dialog_vector_group kasuga-coordinate");
-    const inputs = row.querySelectorAll("input"); assert.equal(inputs.length, 3);
-    assert.equal(row.querySelectorAll("div").filter(n => n.className === "numeric_input_slider").length, 3);
+    const row = root.querySelectorAll("div").find(n => n.dataset.coordinateLabel === label);
+    assert.equal(row.children[0].className, "panel_toolbar_label");
+    const inputs = row.querySelectorAll(".nslide"); assert.equal(inputs.length, 3);
+    assert.equal(row.querySelectorAll(".nslide_tool").length, 3);
+    assert.equal(row.querySelectorAll(".numeric_input_slider").length, 0);
     inputs.forEach((input,i) => { input.value = String(values[i]); input.oninput(); });
   };
   editVector("axis（单位向量）", [0,0,1]);
@@ -492,4 +517,29 @@ test("outliner reuses scoped host CSS through imports and layers with nested CSS
   assert.match(copied,/\.kasuga-ik-tree ul \{ position: relative;/);
   assert.match(copied,/\.kasuga-ik-tree \.outliner_line_guide.*var\(--color-guidelines\)/);
   assert.doesNotMatch(copied,/#cubes_list|\.outliner_object/);
+});
+
+test("NumSlider toolbar updates external values and releases every registered item", () => {
+  const h=host(fixture().groups),parent=new Node("section");let values=[1,2,3];
+  const resource=h.api.mountCoordinateToolbar(parent,"坐标",()=>values,next=>{values=copy(next)},{panel:h.panel});
+  assert.equal(parent.children[0].className,"panel_toolbar_label");
+  assert.equal(parent.children[0].textContent,"坐标");
+  assert.equal(Object.keys(h.BarItems).length,3);assert.equal(Object.keys(h.Toolbars).length,1);
+  resource.sliders.forEach((slider,i)=>{assert.equal(slider.slider_vector,resource.sliders);assert.equal(slider.node.style["--corner-color"],"var(--color-axis-"+["x","y","z"][i]+")")});
+  values=[4,5,6];resource.update();assert.deepEqual(copy(resource.sliders.map(s=>s.input.textContent)),["4","5","6"]);
+  resource.sliders[1].change(n=>n+2);assert.deepEqual(values,[4,7,6]);
+  resource.dispose();resource.dispose();
+  assert.equal(Object.keys(h.BarItems).length,0);assert.equal(Object.keys(h.Toolbars).length,0);
+  assert.equal(h.panel.toolbars.length,0);assert.equal(parent.children.length,0);
+});
+
+test("coordinate gesture commits multiple changes in exactly one Undo transaction", () => {
+  const f=fixture(),h=host(f.groups,{ik:f.ik}),draft=copy(f.ik),parent=new Node("section");
+  const transaction=h.api.coordinateTransaction(()=>h.api.commitLibIk(draft,true));
+  const resource=h.api.mountCoordinateToolbar(parent,"TCP",()=>draft.asset.chains[0].effector_offset.position,
+    value=>{draft.asset.chains[0].effector_offset.position=copy(value)},{panel:h.panel,transaction});
+  resource.sliders[0].onBefore();resource.sliders[0].change(n=>n+1);resource.sliders[0].change(n=>n+2);resource.sliders[0].onAfter();
+  assert.equal(h.edits.length,1);assert.equal(h.edits[0].kasuga_metadata,true);
+  assert.deepEqual(copy(h.api.capture().ik.asset.chains[0].effector_offset.position),[4,2,3]);
+  resource.dispose();
 });

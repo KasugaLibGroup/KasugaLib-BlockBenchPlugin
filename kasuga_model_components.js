@@ -1256,7 +1256,7 @@
     if (key === "joint_max") return c?.joint?.rotation_max ?? fallback;
     return c?.[key] ?? fallback;
   }
-  function commitLibIk(ik) {
+  function commitLibIk(ik, undoOpen = false) {
     const candidates = groupList().map(g => ({ ...g, kasuga_bone: clone(g.kasuga_bone || {}) }));
     if (ik) hydrateIk(ik, candidates);
     else candidates.forEach(g => { delete g.kasuga_bone.ik_role; });
@@ -1268,7 +1268,7 @@
     });
     validate(data);
     stopPreview();
-    Undo.initEdit({ groups: groupList().slice(), kasuga_metadata: true });
+    if (!undoOpen) Undo.initEdit({ groups: groupList().slice(), kasuga_metadata: true });
     for (const g of groupList()) g.kasuga_bone = clone(candidates.find(c => c.uuid === g.uuid).kasuga_bone);
     Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: captured };
     if (!captured) delete Project.kasuga_metadata.ik;
@@ -1329,43 +1329,220 @@
     dialog.show();
   }
   let ikInputSerial = 0;
-  function nativeVectorInput(parent, label, value, change, step = 1) {
-    const row = element("div", {
-      className: "dialog_vector_group kasuga-coordinate",
-    });
-    const draft = value.slice();
-    draft.forEach((v, i) => {
-      const id = "kasuga-coordinate-" + ++ikInputSerial,
-        axis = ["X", "Y", "Z"][i];
-      const update = (next) => {
-        draft[i] = next;
-        change(draft.slice());
-      };
-      // 5.2 uses onChange for both typing and dragging; other hosts use onInput.
-      const control = new Interface.CustomElements.NumericInput(id, {
-        value: v,
-        min: -Infinity,
-        max: Infinity,
-        step,
-        onInput: update,
-        onChange: update,
-        onBlur: () => update(control.value),
-      });
-      const input = control.node.querySelector("input");
-      input.name = id;
-      input.setAttribute("aria-label", label + " " + axis);
-      row.append(
-        element(
-          "label",
-          { htmlFor: id, className: "color_" + axis.toLowerCase() },
-          axis,
-        ),
-        control.node,
-      );
-    });
-    parent.append(row);
-    return row;
+  const coordinateToolbars = new Set(),
+    pendingCoordinateRows = new Map();
+  let coordinateSerial = 0;
+  function coordinateTransaction(commit) {
+    const project = Project;
+    let open = false;
+    return {
+      before() {
+        if (open) return;
+        if (Project !== project) throw Error("项目已切换，请重新编辑");
+        stopPreview();
+        Undo.initEdit({
+          groups: groupList().slice(),
+          outliner: true,
+          kasuga_metadata: true,
+        });
+        open = true;
+      },
+      after() {
+        if (!open) return;
+        try {
+          if (Project !== project) throw Error("项目已切换，请重新编辑");
+          commit();
+        } catch (error) {
+          Undo.cancelEdit();
+          refreshConfig(true);
+          report(error);
+        } finally {
+          open = false;
+        }
+      },
+      cancel() {
+        if (open) {
+          Undo.cancelEdit();
+          open = false;
+        }
+      },
+    };
   }
+  function mountCoordinateToolbar(parent, label, get, change, options = {}) {
+    const id = "kasuga_coordinate_" + ++coordinateSerial;
+    const panel = configPanel || options.panel;
+    if (!panel) throw Error("Kasuga coordinate toolbar requires a Panel");
+    const transaction = options.transaction || {
+      before() {},
+      after() {},
+      cancel() {},
+    };
+    const sliders = ["x", "y", "z"].map(
+      (color, axis) =>
+        new NumSlider(id + "_" + color, {
+          name: label + " · " + color.toUpperCase(),
+          color,
+          get: () => get()[axis],
+          getInterval: (event) =>
+            (options.step || 1) *
+            (event?.shiftKey ? 0.25 : event?.ctrlOrCmd ? 0.1 : 1),
+          change: (modify) => {
+            const values = get().slice();
+            values[axis] = modify(values[axis]);
+            change(values);
+            sliders.forEach((slider) => slider.update());
+          },
+          onBefore: () => transaction.before(),
+          onAfter: () => transaction.after(),
+        }),
+    );
+    sliders.forEach((slider) => {
+      slider.slider_vector = sliders;
+      const inner = slider.node.querySelector(".nslide"),
+        lock = inner.requestPointerLock?.bind(inner);
+      if (lock)
+        inner.requestPointerLock = (...args) => {
+          // Pointer lock is optional; the native drag still uses movementX when it is refused.
+          const failed = (error) => {
+            if (
+              inner.isConnected &&
+              !["WrongDocumentError", "AbortError"].includes(error.name)
+            )
+              throw error;
+          };
+          try {
+            const request = lock(...args);
+            return request?.catch ? request.catch(failed) : request;
+          } catch (error) {
+            return failed(error);
+          }
+        };
+    });
+    const toolbar = new Toolbar({
+      id,
+      name: label.split("（")[0].trim(),
+      label: true,
+      children: sliders,
+    });
+    const anchor = element("div", { className: "toolbar" });
+    anchor.setAttribute("toolbar_id", id + "_anchor");
+    parent.append(anchor);
+    panel.addToolbar(toolbar, id + "_anchor");
+    anchor.remove();
+    toolbar.update(true);
+    const content = toolbar.node.querySelector(".content");
+    const fit = () => {
+      if (!content.clientWidth) return;
+      const style = getComputedStyle(sliders[0].node),
+        gap = parseFloat(getComputedStyle(content).columnGap) || 0;
+      const margin =
+        (parseFloat(style.marginLeft) || 0) +
+        (parseFloat(style.marginRight) || 0);
+      const width = (content.clientWidth - 3 * margin - 2 * gap) / 3;
+      sliders.forEach((slider) => slider.setWidth(width));
+    };
+    const observer =
+      typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(fit);
+    observer?.observe(content);
+    fit();
+    let disposed = false;
+    const resource = {
+      toolbar,
+      sliders,
+      update() {
+        sliders.forEach((slider) => slider.update());
+        fit();
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        transaction.cancel();
+        observer?.disconnect();
+        sliders.forEach((slider) => {
+          toolbar.remove(slider, false);
+          slider.delete();
+        });
+        if (typeof toolbar.delete === "function") toolbar.delete();
+        else {
+          toolbar.node.remove();
+          toolbar.label_node?.remove();
+          if (Toolbars[toolbar.id] === toolbar) delete Toolbars[toolbar.id];
+        }
+        if (typeof BARS !== "undefined") delete BARS.stored[toolbar.id];
+        const index = panel.toolbars.indexOf(toolbar);
+        if (index >= 0) panel.toolbars.splice(index, 1);
+        coordinateToolbars.delete(resource);
+      },
+    };
+    coordinateToolbars.add(resource);
+    resource.update();
+    return resource;
+  }
+  function disposeCoordinateToolbars() {
+    [...coordinateToolbars].forEach((resource) => resource.dispose());
+    pendingCoordinateRows.clear();
+  }
+  function nativeVectorInput(parent, label, value, change, options = {}) {
+    const node = element("div"),
+      id = "kasuga-coordinate-row-" + ++coordinateSerial;
+    node.dataset.coordinateRow = id;
+    parent.append(node);
+    let values = value.slice();
+    pendingCoordinateRows.set(id, () =>
+      mountCoordinateToolbar(
+        node,
+        label,
+        () => values,
+        (next) => {
+          values = next;
+          change(next);
+        },
+        options,
+      ),
+    );
+    return node;
+  }
+  function mountPendingCoordinateToolbars(root) {
+    root.querySelectorAll("[data-coordinate-row]").forEach((node) => {
+      const mount = pendingCoordinateRows.get(node.dataset.coordinateRow);
+      if (mount) {
+        pendingCoordinateRows.delete(node.dataset.coordinateRow);
+        mount();
+      }
+    });
+  }
+  const CoordinateToolbarComponent = {
+    props: {
+      value: Array,
+      label: String,
+      step: Number,
+      transaction: Object,
+      panel: Object,
+    },
+    render(h) {
+      return h("div", { attrs: { "data-coordinate-label": this.label } });
+    },
+    mounted() {
+      this.coordinateValues = this.value.slice();
+      this.coordinateResource = mountCoordinateToolbar(
+        this.$el,
+        this.label,
+        () => this.coordinateValues,
+        (value) => {
+          this.coordinateValues = value;
+          this.$emit("input", value);
+        },
+        { step: this.step, transaction: this.transaction, panel: this.panel },
+      );
+    },
+    updated() {
+      this.coordinateValues = this.value.slice();
+      this.coordinateResource?.update();
+    },
+    beforeDestroy() {
+      this.coordinateResource?.dispose();
+    },
+  };
   let libIkVue;
   function destroyLibIkUI() {
     libIkVue?.$destroy();
@@ -1542,6 +1719,10 @@
           .map((g) => [g.uuid, { name: g.name, icon: "folder" }]),
       ]);
     const TreeItem = libIkTreeComponent();
+    const coordinateEdit = coordinateTransaction(() => {
+      const savedState = nextState();
+      commitLibIk(result(), true); ikTreeState.set(project, savedState); refreshConfig(true);
+    });
     libIkVue = new Vue({
       data: () => ({ draft, revision: 0, status: "" }),
       methods: {
@@ -1636,39 +1817,10 @@
             typeof value === "boolean" ? [input, labelNode] : [labelNode, input],
           );
         };
-        const vectorField = (label, values, fn, step = 1) => {
-          const draftValues = values.slice();
-          return h("fieldset", { class: "kasuga-ik-vector" }, [
-            h("legend", label),
-            h(
-              "div",
-              { class: "dialog_vector_group kasuga-coordinate" },
-              values.flatMap((v, i) => {
-                const axis = ["X", "Y", "Z"][i],
-                  control = numeric(
-                    label + " " + axis,
-                    v,
-                    (next) => {
-                      draftValues[i] = next;
-                      fn(draftValues.slice());
-                    },
-                    step,
-                  );
-                return [
-                  h(
-                    "label",
-                    {
-                      class: "color_" + axis.toLowerCase(),
-                      attrs: { for: control.data.attrs["data-input-id"] },
-                    },
-                    axis,
-                  ),
-                  control,
-                ];
-              }),
-            ),
-          ]);
-        };
+        const vectorField = (label, values, fn, step = 1) => h(CoordinateToolbarComponent, {
+          props: {label, value: values, step, transaction: coordinateEdit, panel: configPanel},
+          on: {input: change(fn)},
+        });
         const rotationField = (label, q, fn) =>
           vectorField(label, degreesFromQuaternion(q), (degrees) =>
             fn(quaternionFromDegrees(degrees)),
@@ -2088,6 +2240,7 @@
     selectionKey = key;
     panelState = { bones: bones.map((b) => b.uuid), values: {}, fields: {} };
     const root = configPanel.node;
+    disposeCoordinateToolbars();
     destroyLibIkUI();
     root.replaceChildren();
     const tabs = element("div", { className: "kasuga-row" });
@@ -2248,7 +2401,10 @@
         row.append(select);
         button("点选骨骼", () => beginBonePick(key), row, `pick-${key}`);
       } else if (type === "vector") {
-        nativeVectorInput(row, label, value, mark);
+        heading.replaceChildren(enabled);
+        if (bones.length < 2) heading.remove();
+        nativeVectorInput(row, label + (mixed ? " · 多个不同值" : ""), value, mark,
+          {transaction: coordinateTransaction(() => commitConfig(panelState, panelState.bones, configMode, true))});
       } else if (type === "select") {
         const select = element("select");
         for (const [v, name] of Object.entries(options))
@@ -2270,6 +2426,7 @@
       (basicFields.includes(key) ? root : advanced).append(row);
     }
     root.append(advanced);
+    mountPendingCoordinateToolbars(root);
     const apply = element("div", { className: "kasuga-row kasuga-apply" });
     button(
       `应用到 ${bones.length} 根骨骼`,
@@ -2302,6 +2459,7 @@
     change = panelState,
     ids = panelState.bones,
     mode = configMode,
+    undoOpen = false,
   ) {
     if (!Object.values(change.fields).some(Boolean))
       throw Error("请先修改参数；修改后会自动加入应用列表");
@@ -2317,7 +2475,7 @@
         groupList().find((g) => g.uuid === bone.id),
       );
     if (groups.some((group) => !group)) throw Error("骨骼已删除，请重新选择");
-    Undo.initEdit({ groups, outliner: !!change.fields.parent_group });
+    if (!undoOpen) Undo.initEdit({ groups, outliner: !!change.fields.parent_group });
     for (const group of groups) {
       const bone = data.bones.find((b) => b.id === group.uuid);
       group.kasuga_components = clone(bone.components || {});
@@ -4011,6 +4169,7 @@
       };
     },
     onunload() {
+      disposeCoordinateToolbars();
       destroyLibIkUI();
       lightDialog?.hide();
       lightDialog?.delete();
@@ -4020,7 +4179,11 @@
       emitterDialog = null;
       endDrag(false);
       picking = null;
-      modes.splice(0).forEach((mode) => mode.delete());
+      modes.splice(0).forEach((mode) => {
+        mode.delete();
+        KeybindItem.prototype.delete.call(mode);
+        if (Keybinds.extra[mode.id] === mode) delete Keybinds.extra[mode.id];
+      });
       disposeEditor();
       configPanel?.delete();
       configPanel = null;
