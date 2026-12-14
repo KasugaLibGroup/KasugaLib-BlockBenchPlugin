@@ -1062,6 +1062,8 @@
     listeners = [],
     preview = null;
   let originalJavaLocators;
+  // render_frame ends the host's draw cycle; all viewports in that cycle share one solve.
+  let previewFrame = 0;
   const groupList = () => Group.all;
   const locatorList = () => Locator.all;
   const sourceGroup = (node) =>
@@ -3186,7 +3188,7 @@
   }
   function beginDrag(bone, view, event, axis) {
     const wasPreview = !!preview;
-    stopPreview();
+    if (preview?.libIk) preview.restore(); else stopPreview();
     updateEditor();
     const physics = configMode === "physics";
     if (physics && !bone.kasuga_components?.physics)
@@ -3330,7 +3332,7 @@
     Canvas.updateAll();
     refreshConfig(true);
     rebuildEditor();
-    if (d.wasPreview && commit) startPreview();
+    if (d.wasPreview && commit && !preview) startPreview();
     if (failure) throw failure;
   }
   function configureSync() {
@@ -3938,6 +3940,7 @@
     const particles = new Map(),
       bodies = new Map(),
       poses = new Map();
+    const lastPoses = new Map();
     const lightPreviews = [];
     for (const light of data.lights || []) {
       const node = locatorList().find((entry) => entry.uuid === light.id);
@@ -4012,7 +4015,12 @@
     }
     const restore = () => {
       for (const [obj, pose] of poses) {
-        if (
+        if (libIk) {
+          // Native tools may update position without replacing the preview rotation.
+          if (obj.quaternion.equals(pose.appliedQ)) obj.quaternion.copy(pose.baseQ);
+          if (obj.position.equals(pose.appliedP)) obj.position.copy(pose.baseP);
+          obj.updateMatrixWorld(true);
+        } else if (
           obj.quaternion.equals(pose.appliedQ) &&
           obj.position.equals(pose.appliedP)
         ) {
@@ -4036,6 +4044,23 @@
         if (obj.parent !== expected) expected.add(obj);
         if (node instanceof Group) { obj.position.fromArray(node.origin); if (parent) obj.position.sub(new THREE.Vector3().fromArray(parent.origin)); }
       }
+    };
+    const reapply = () => {
+      syncHierarchy();
+      for (const [obj, pose] of lastPoses) {
+        if (!obj.quaternion.equals(pose.appliedQ)) {
+          pose.baseQ.copy(obj.quaternion);
+          obj.quaternion.multiply(pose.correctionQ);
+          pose.appliedQ.copy(obj.quaternion);
+        }
+        if (!obj.position.equals(pose.appliedP)) {
+          pose.baseP.copy(obj.position);
+          pose.appliedP.copy(obj.position);
+        }
+        poses.set(obj, pose);
+        obj.updateMatrixWorld(true);
+      }
+      Canvas.scene.updateMatrixWorld(true);
     };
     function solveLibIk() {
       const ik = Project.kasuga_metadata?.ik;
@@ -4302,7 +4327,19 @@
       for (const [obj, pose] of poses) {
         pose.appliedQ.copy(obj.quaternion);
         pose.appliedP.copy(obj.position);
+        if (libIk) pose.correctionQ = pose.baseQ.clone().invert().multiply(pose.appliedQ);
       }
+      if (libIk) {
+        lastPoses.clear();
+        for (const [obj, pose] of poses) lastPoses.set(obj, pose);
+      }
+    };
+    let solvedFrame = -1;
+    const prepareRender = () => {
+      if (solvedFrame !== previewFrame) {
+        tick();
+        solvedFrame = previewFrame;
+      } else reapply();
     };
     preview = {
       project,
@@ -4312,10 +4349,10 @@
       restoreHierarchy,
       tick,
       data,
-      libIk, runtimes, diagnostics, poses, syncHierarchy, validationError: "", solveMilliseconds: 0,
+      libIk, runtimes, diagnostics, poses, syncHierarchy, reapply, prepareRender, validationError: "", solveMilliseconds: 0,
     };
     if (libIkVue) libIkVue.previewActive = libIk;
-    tick();
+    if (libIk) prepareRender(); else tick();
   }
   function listen(target, event, callback) {
     target.on(event, callback);
@@ -4403,7 +4440,7 @@
             const running = preview?.libIk && preview.project === Project ? preview : null;
             if (running) { running.restore(); running.restoreHierarchy(); }
             try { return compile.apply(this, args); }
-            finally { if (running && preview === running) { running.syncHierarchy(); running.tick(0); } }
+            finally { if (running && preview === running) running.reapply(); }
           };
           codec.compile = compileWithoutPreview;
           listeners.push(() => { if (codec.compile === compileWithoutPreview) codec.compile = compile; });
@@ -4418,19 +4455,34 @@
             }),
           );
         }
+      // Preview.render always precedes renderer.render, including direct tool renders.
+      // Hook the draw boundary so a native transform reset can never reach the screen.
+      const render = Preview.prototype.render;
+      const renderWithLibIk = function (...args) {
+        if (preview?.libIk) {
+          if (preview.project !== Project) stopPreview();
+          else if (preview.manual) preview.reapply();
+          else preview.prepareRender();
+          updateEditor();
+        }
+        return render.apply(this, args);
+      };
+      Preview.prototype.render = renderWithLibIk;
+      listeners.push(() => { if (Preview.prototype.render === renderWithLibIk) Preview.prototype.render = render; });
       listen(
         Blockbench,
         "render_frame",
         guarded(() => {
-          if (preview && !preview.manual && !(Animator.open && Timeline.playing)) preview.tick();
-          updateEditor();
+          previewFrame++;
+          if (preview && !preview.libIk && !preview.manual && !(Animator.open && Timeline.playing)) preview.tick();
+          if (!preview?.libIk) updateEditor();
         }),
       );
       listen(
         Blockbench,
         "display_animation_frame",
         guarded(() => {
-          if (preview && !preview.manual) preview.tick();
+          if (preview && !preview.libIk && !preview.manual) preview.tick();
         }),
       );
       for (const event of [
@@ -4441,7 +4493,9 @@
       ])
         listen(Blockbench, event, stopPreview);
       for (const event of ["undo", "redo", "init_edit"]) listen(Blockbench, event, () => {
-        if (preview?.libIk) preview.restore(); else stopPreview();
+        // Group Undo stores authored fields, never mesh quaternions. Keep the correction
+        // until the next draw boundary instead of exposing a bare pose during interaction.
+        if (!preview?.libIk) stopPreview();
       });
       // Available for console diagnostics and repeatable real-host smoke tests; not persisted.
       window.KasugaModelComponents = {
