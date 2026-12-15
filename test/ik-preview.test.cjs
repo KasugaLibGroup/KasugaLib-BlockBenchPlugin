@@ -145,3 +145,88 @@ test('FREE_ROTATION preset without explicit DOF preserves three independent rota
   assert.equal(preset.dofCount,3);assert.deepEqual(Array.from(actual.position),position);assert.deepEqual(Array.from(actual.orientation),orientation);
   preset.extractSeed([preset.localRotation(0,[.2,-.3,.4])]).forEach((v,i)=>close(v,[.2,-.3,.4][i]));
 });
+function translationChain(dof = { translation: {
+  x: { state: "LIMITED", min: -32, max: 32 }, y: { state: "LIMITED", min: -16, max: 16 }, z: { state: "LOCKED" } } }) {
+  const { chain } = single();
+  const joint = chain.links[0];
+  joint.type = "FREE_ROTATION";
+  for (const key of ["axis", "reference_direction", "min", "max"]) delete joint[key];
+  joint.dof = dof;
+  chain.solver.variable_scales = (dof.rotation ? Object.values(dof.rotation).filter(a => a.state !== "LOCKED") : [])
+    .concat(Object.values(dof.translation).filter(a => a.state !== "LOCKED")).map(() => 1);
+  chain.solver.position_tolerance = .00016; chain.solver.orientation_tolerance = .001;
+  const runtime = core.createDlsRuntime(chain, [{ position: [0, 0, 0], orientation: [0, 0, 0, 1] }], undefined,
+    { position: [1, 0, 0], orientation: [0, 0, 0, 1] });
+  const target = { mask: mask(["px", "py", "pz"]), weights: { position: 1, orientation: 1 } };
+  return { chain, joint, runtime, target };
+}
+test('a translation joint slides along joint-frame axes in pixel units with a pure line-velocity column', () => {
+  const { runtime } = translationChain();
+  assert.equal(runtime.dofCount, 2);
+  assert.deepEqual(Array.from(runtime.evaluate([0.5, -0.25]).position), [1.5, -0.25, 0]);
+  assert.deepEqual(runtime.extractSeed(), [0, 0]);
+  assert.equal(runtime.maxTranslationIncrement([3, 4, 0]), 5);
+  // The limited interval is pixel/16, so the far target clamps to the authored block bounds.
+  const target = { mask: mask(["px", "py", "pz"]), weights: { position: 1, orientation: 1 } };
+  const far = runtime.solve({ position: [-10, 0, 0], orientation: [0, 0, 0, 1] }, target);
+  assert.notEqual(far.status, "SATISFIED");
+  far.candidate.forEach((v, i) => assert.ok(v >= [-2, -1][i] - 1e-12 && v <= [2, 1][i] + 1e-12));
+  const snapshot = runtime.evaluate([0, 0]), axis = Array.from(snapshot.axes[1]);
+  axis.forEach((v, i) => close(v, [0, 1, 0][i], 1e-12));
+});
+test('mixed rotation and translation DOFs solve together with rotation first in the variable vector', () => {
+  const { chain, joint, target } = translationChain({
+    rotation: { x: { state: "LOCKED" }, y: { state: "LOCKED" }, z: { state: "LIMITED", min: -90, max: 90 } },
+    translation: { x: { state: "LIMITED", min: -32, max: 32 }, y: { state: "LOCKED" }, z: { state: "LOCKED" } },
+  });
+  joint.frame_orientation = core.quaternionFromDegrees([25, 35, 15]);
+  const rt = core.createDlsRuntime(chain, [{ position: [0, 0, 0], orientation: core.quaternionFromDegrees([10, -30, 20]) }],
+    undefined, { position: [1, 0, 0], orientation: [0, 0, 0, 1] });
+  const pose = rt.evaluate([Math.PI / 6, 0.2]), goal = { position: Array.from(pose.position), orientation: [0, 0, 0, 1] };
+  const result = rt.solve(goal, target);
+  assert.equal(result.status, "SATISFIED");
+  assert.ok(Math.abs(result.angles[0] - Math.PI / 6) < 1e-3);
+  assert.ok(Math.abs(result.angles[1] - 0.2) < 1e-3);
+  assert.ok(result.positionResidual < 1e-3);
+});
+test('DLS caps each joint translation L2 delta by max_translation_step in block units', () => {
+  const { chain, runtime, target } = translationChain();
+  chain.solver.max_translation_step = 8; // 8 px = 0.5 block
+  chain.solver.iterations = 1; runtime.configure(chain);
+  const result = runtime.solve({ position: [5, 3, 0], orientation: [0, 0, 0, 1] }, target);
+  assert.equal(result.iterations, 1);
+  assert.ok(Math.hypot(result.candidate[0], result.candidate[1]) <= 0.5 + 1e-12);
+  chain.solver.variable_scales = [1]; runtime.configure(chain);
+  assert.throws(() => runtime.solve({ position: [.1, 0, 0], orientation: [0, 0, 0, 1] }, target), /variable_scales.*2/);
+});
+test('one translation step budget covers the whole chain and zero rotation step keeps slides alive', () => {
+  const { chain } = translationChain();
+  const slider = { role: "b", type: "FREE_ROTATION", reference: "BIND", frame_orientation: [0, 0, 0, 1],
+    dof: { translation: { x: { state: "LIMITED", min: -32, max: 32 }, y: { state: "LOCKED" }, z: { state: "LOCKED" } } } };
+  chain.links.push(slider);
+  chain.solver.variable_scales = [1, 1, 1];
+  chain.solver.max_translation_step = 8; chain.solver.iterations = 1;
+  const runtime = core.createDlsRuntime(chain, [{ position: [0, 0, 0], orientation: [0, 0, 0, 1] },
+    { position: [1, 0, 0], orientation: [0, 0, 0, 1] }], undefined, { position: [1, 0, 0], orientation: [0, 0, 0, 1] });
+  const target = { mask: mask(["px", "py", "pz"]), weights: { position: 1, orientation: 1 } };
+  const step = runtime.solve({ position: [9, 6, 0], orientation: [0, 0, 0, 1] }, target);
+  const squared = step.candidate.reduce((sum, v) => sum + v * v, 0);
+  assert.ok(Math.sqrt(squared) <= 0.5 + 1e-12);
+  // max_rotation_step=0 stops rotation without freezing the slides.
+  chain.solver.max_rotation_step = 0; chain.solver.iterations = 64; runtime.configure(chain);
+  const mixed = translationChain({
+    rotation: { x: { state: "LOCKED" }, y: { state: "LOCKED" }, z: { state: "LIMITED", min: -90, max: 90 } },
+    translation: { x: { state: "LIMITED", min: -32, max: 32 }, y: { state: "LOCKED" }, z: { state: "LOCKED" } },
+  });
+  mixed.chain.solver.max_rotation_step = 0; mixed.runtime.configure(mixed.chain);
+  const slid = mixed.runtime.solve({ position: [2, 0, 0], orientation: [0, 0, 0, 1] }, mixed.target);
+  assert.ok(Math.abs(slid.candidate[1]) > 1e-6);
+  assert.equal(slid.candidate[0], 0);
+});
+test('translation projection clamps each LIMITED axis inside the line search', () => {
+  const { chain, runtime, target } = translationChain();
+  chain.solver.iterations = 64; runtime.configure(chain);
+  const far = runtime.solve({ position: [-8, -7, 0], orientation: [0, 0, 0, 1] }, target);
+  assert.notEqual(far.status, "SATISFIED");
+  assert.equal(far.candidate[0], -2); assert.equal(far.candidate[1], -1);
+});

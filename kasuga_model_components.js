@@ -112,6 +112,39 @@
     finite(q, "rotation angle");
     return variable.state === "FREE" ? ikNearestAngle(q, seed) : projectHingeAngle(q, seed, variable.min, variable.max);
   }
+  // Translation limits are authored in pixel and solved in block units.
+  function projectTranslationVariable(variable, q) {
+    finite(q, "translation offset");
+    return Math.max(variable.min, Math.min(variable.max, q));
+  }
+  // Explicit dof variables are joint-frame X/Y/Z; the legacy PRISMATIC preset
+  // keeps its declared unit axis and scalar pixel limits.
+  function ikTranslationVariables(joint) {
+    if (!joint.dof) {
+      if (joint.type !== "PRISMATIC") return [];
+      const index = ikDisplayAxisIndex(joint), direction = [0, 0, 0];
+      if (Array.isArray(joint.axis) && joint.axis.length === 3) for (let i = 0; i < 3; i++) direction[i] = joint.axis[i];
+      else direction[index] = 1;
+      return [{ kind: "translation", axis: index, direction, state: "LIMITED",
+        min: (Number.isFinite(joint.min) ? joint.min : 0) / IK_PIXELS_PER_BLOCK,
+        max: (Number.isFinite(joint.max) ? joint.max : 0) / IK_PIXELS_PER_BLOCK }];
+    }
+    const translation = joint.dof.translation;
+    if (!translation) return [];
+    return IK_DOF_AXES.flatMap((key, axis) => {
+      const limit = translation[key];
+      if (!limit || limit.state === "LOCKED") return [];
+      const direction = [0, 0, 0]; direction[axis] = 1;
+      return [{ kind: "translation", axis, direction, state: limit.state,
+        min: (Number.isFinite(limit.min) ? limit.min : 0) / IK_PIXELS_PER_BLOCK,
+        max: (Number.isFinite(limit.max) ? limit.max : 0) / IK_PIXELS_PER_BLOCK }];
+    });
+  }
+  // Chain order, then rotation X/Y/Z, then translation X/Y/Z; LOCKED axes never allocate.
+  function ikJointVariables(joint) {
+    return [...ikRotationVariables(joint).map(variable => ({ kind: "rotation", ...variable })),
+      ...ikTranslationVariables(joint)];
+  }
   function projectSphericalAngles(joint, values, seed = [0, 0, 0]) {
     vector(Array.from(values), "spherical angles");
     const result = [0, 0, 0];
@@ -165,11 +198,14 @@
   function createDlsRuntime(chain, locals, rootParent = identityPose(), effectorRelative = identityPose()) {
     chain = ikPreviewChain(chain);
     const reject = ikPreviewRejectReason({chains: [chain]}); if (reject) throw Error(reject);
-    // Joint slices expand in chain order, then X/Y/Z, omitting LOCKED axes.
-    const jointCount = chain.links.length, jointOffsets = [0], variables = [],
-      layout = chain.links.map(j => ikRotationVariables(j).map(v => v.axis).join(",")).join(":");
+    // Joint slices expand in chain order, then rotation X/Y/Z, then translation X/Y/Z, omitting LOCKED axes.
+    const jointCount = chain.links.length, jointOffsets = [0], rotationCounts = [], variables = [],
+      layoutOf = joint => ikJointVariables(joint).map(v => v.kind[0] + v.axis).join(","),
+      layout = chain.links.map(layoutOf).join(":");
     chain.links.forEach(joint => {
-      const active = ikRotationVariables(joint); variables.push(...active); jointOffsets.push(variables.length);
+      const active = ikJointVariables(joint);
+      rotationCounts.push(ikRotationVariables(joint).length);
+      variables.push(...active); jointOffsets.push(variables.length);
     });
     const n = variables.length, buffer = size => new Float64Array(size),
       sample = () => ({position: buffer(3), orientation: buffer(4), pivots: Array.from({length: n}, () => buffer(3)), axes: Array.from({length: n}, () => buffer(3))}),
@@ -177,49 +213,75 @@
       normal = buffer(n * n), lower = buffer(n * n), gradient = buffer(n), y = buffer(n),
       row = buffer(n), error = buffer(6), p = buffer(3), q = buffer(4), localQ = buffer(4), tempQ = buffer(4), temp = buffer(3),
       localAxes = Array.from({length: jointCount}, () => buffer(3)), binds = locals.map(l => l.orientation.slice()),
-      dense = buffer(3), parentFrame = buffer(4);
-    let lastValid = null, current = a, probe = b;
+      dense = buffer(3), parentFrame = buffer(4), frameQ = buffer(4);
+    let lastValid = null, current = a, probe = b, hasTranslation = variables.some(v => v.kind === "translation");
     const offset = identityPose();
     function configure(next) {
       next = ikPreviewChain(next);
-      if (next.links.map(j => ikRotationVariables(j).map(v => v.axis).join(",")).join(":") !== layout)
-        throw Error("rotation DOF layout changed; recreate runtime");
+      if (next.links.map(layoutOf).join(":") !== layout)
+        throw Error("DOF layout changed; recreate runtime");
       chain = next;
       offset.position = next.effector_offset.position.map(v => v / IK_PIXELS_PER_BLOCK);
       offset.orientation = next.effector_offset.orientation;
       for (let i = 0; i < jointCount; i++) {
-        const active = ikRotationVariables(next.links[i]);
+        const active = ikJointVariables(next.links[i]);
         for (let k = 0; k < active.length; k++) variables[jointOffsets[i] + k] = active[k];
-        if (active.length === 1) ikQuatRotate(next.links[i].frame_orientation, next.links[i].axis, localAxes[i]);
+        if (rotationCounts[i] === 1) ikQuatRotate(next.links[i].frame_orientation, next.links[i].axis, localAxes[i]);
       }
+      hasTranslation = variables.some(v => v.kind === "translation");
     }
     configure(chain);
+    const projectVariable = (variable, angle, seed) =>
+      variable.kind === "translation" ? projectTranslationVariable(variable, angle) : projectRotationVariable(variable, angle, seed);
     function evaluate(values, out = a) {
       p.set(rootParent.position); q.set(rootParent.orientation);
       let scale = rootParent.scale ?? 1;
       for (let i = 0; i < jointCount; i++) {
-        const l = locals[i], j = chain.links[i], frame = j.frame_orientation, begin = jointOffsets[i], end = jointOffsets[i + 1];
+        const l = locals[i], j = chain.links[i], frame = j.frame_orientation, begin = jointOffsets[i], end = jointOffsets[i + 1],
+          rotEnd = begin + rotationCounts[i];
         temp[0] = l.position[0] * scale; temp[1] = l.position[1] * scale; temp[2] = l.position[2] * scale;
         ikQuatRotate(q, temp, temp); for (let k = 0; k < 3; k++) p[k] += temp[k];
-        ikQuatMultiply(binds[i], frame, localQ);
-        if (end - begin === 1) {
-          const s = Math.sin(values[begin] / 2);
-          tempQ[0] = j.axis[0] * s; tempQ[1] = j.axis[1] * s; tempQ[2] = j.axis[2] * s; tempQ[3] = Math.cos(values[begin] / 2);
-        } else {
-          dense.fill(0); for (let k = begin; k < end; k++) dense[variables[k].axis] = values[k];
-          ikQuatMultiply(q, localQ, parentFrame);
-          const sx = Math.sin(dense[0] / 2), sy = Math.sin(dense[1] / 2), sz = Math.sin(dense[2] / 2),
-            cx = Math.cos(dense[0] / 2), cy = Math.cos(dense[1] / 2), cz = Math.cos(dense[2] / 2);
-          tempQ[0] = sx * cy * cz - cx * sy * sz; tempQ[1] = cx * sy * cz + sx * cy * sz;
-          tempQ[2] = cx * cy * sz - sx * sy * cz; tempQ[3] = cx * cy * cz + sx * sy * sz;
+        if (rotEnd < end) {
+          // T·R: the translation offset is added to the base translation along joint-frame axes.
+          ikQuatMultiply(binds[i], frame, frameQ);
+          temp[0] = 0; temp[1] = 0; temp[2] = 0;
+          for (let k = rotEnd; k < end; k++) {
+            const direction = variables[k].direction, v = values[k];
+            temp[0] += direction[0] * v; temp[1] += direction[1] * v; temp[2] += direction[2] * v;
+          }
+          ikQuatRotate(frameQ, temp, temp);
+          for (let c = 0; c < 3; c++) temp[c] *= scale;
+          ikQuatRotate(q, temp, temp); for (let c = 0; c < 3; c++) p[c] += temp[c];
+          for (let k = rotEnd; k < end; k++) {
+            ikQuatRotate(frameQ, variables[k].direction, temp);
+            ikQuatRotate(q, temp, out.axes[k]);
+            // Java keeps the ancestor scale in the translation column instead of normalizing it.
+            for (let c = 0; c < 3; c++) out.axes[k][c] *= scale;
+          }
         }
-        ikQuatMultiply(localQ, tempQ, localQ); ikQuatInverse(frame, tempQ); ikQuatMultiply(localQ, tempQ, localQ);
+        // Rotation pivots sit at the translated joint origin so T·R never leaks the slid offset into the lever arm.
+        for (let k = begin; k < rotEnd; k++) out.pivots[k].set(p);
+        if (rotEnd === begin) localQ.set(binds[i]);
+        else {
+          ikQuatMultiply(binds[i], frame, localQ);
+          if (rotEnd - begin === 1) {
+            const s = Math.sin(values[begin] / 2);
+            tempQ[0] = j.axis[0] * s; tempQ[1] = j.axis[1] * s; tempQ[2] = j.axis[2] * s; tempQ[3] = Math.cos(values[begin] / 2);
+          } else {
+            dense.fill(0); for (let k = begin; k < rotEnd; k++) dense[variables[k].axis] = values[k];
+            ikQuatMultiply(q, localQ, parentFrame);
+            const sx = Math.sin(dense[0] / 2), sy = Math.sin(dense[1] / 2), sz = Math.sin(dense[2] / 2),
+              cx = Math.cos(dense[0] / 2), cy = Math.cos(dense[1] / 2), cz = Math.cos(dense[2] / 2);
+            tempQ[0] = sx * cy * cz - cx * sy * sz; tempQ[1] = cx * sy * cz + sx * cy * sz;
+            tempQ[2] = cx * cy * sz - sx * sy * cz; tempQ[3] = cx * cy * cz + sx * sy * sz;
+          }
+          ikQuatMultiply(localQ, tempQ, localQ); ikQuatInverse(frame, tempQ); ikQuatMultiply(localQ, tempQ, localQ);
+        }
         ikQuatMultiply(q, localQ, q);
         const normQ = Math.hypot(q[0], q[1], q[2], q[3]); for (let k = 0; k < 4; k++) q[k] /= normQ;
         scale *= l.scale ?? 1;
-        for (let k = begin; k < end; k++) {
-          out.pivots[k].set(p);
-          if (end - begin === 1) ikQuatRotate(q, localAxes[i], out.axes[k]);
+        for (let k = begin; k < rotEnd; k++) {
+          if (rotEnd - begin === 1) ikQuatRotate(q, localAxes[i], out.axes[k]);
           else {
             const axis = variables[k].axis, sy = Math.sin(dense[1]), cy = Math.cos(dense[1]), sz = Math.sin(dense[2]), cz = Math.cos(dense[2]);
             // Spatial ZYX derivatives: A Rz Ry X, A Rz Y, A Z.
@@ -253,31 +315,55 @@
     function extractSeed(localRotations = locals.map(l => l.orientation), reference = Array(n).fill(0)) {
       const seed = [];
       for (let i = 0; i < jointCount; i++) {
-        const begin = jointOffsets[i], end = jointOffsets[i + 1], joint = chain.links[i];
-        if (end - begin === 1) seed.push(extractHingeAngle(binds[i], joint, localRotations[i], reference[begin]));
-        else {
-          const denseSeed = [0, 0, 0]; for (let k = begin; k < end; k++) denseSeed[variables[k].axis] = reference[k];
+        const begin = jointOffsets[i], rotEnd = begin + rotationCounts[i], end = jointOffsets[i + 1], joint = chain.links[i];
+        if (rotEnd - begin === 1) seed.push(extractHingeAngle(binds[i], joint, localRotations[i], reference[begin]));
+        else if (rotEnd - begin > 1) {
+          const denseSeed = [0, 0, 0]; for (let k = begin; k < rotEnd; k++) denseSeed[variables[k].axis] = reference[k];
           const extracted = projectSphericalAngles(joint, extractSphericalAngles(binds[i], joint, localRotations[i], denseSeed), denseSeed);
-          for (let k = begin; k < end; k++) seed.push(extracted[variables[k].axis]);
+          for (let k = begin; k < rotEnd; k++) seed.push(extracted[variables[k].axis]);
         }
+        // Translation has no bind measurement; preview restarts every slide at zero.
+        for (let k = rotEnd; k < end; k++) seed.push(0);
       }
       return seed;
     }
     function localRotation(joint, values, out) {
-      const begin = jointOffsets[joint], end = jointOffsets[joint + 1];
-      if (end - begin === 1) return hingeLocalRotation(binds[joint], chain.links[joint], values[begin], out);
-      const xyz = [0, 0, 0]; for (let k = begin; k < end; k++) xyz[variables[k].axis] = values[k];
+      const begin = jointOffsets[joint], rotEnd = begin + rotationCounts[joint];
+      if (rotEnd === begin) return binds[joint].slice();
+      if (rotEnd - begin === 1) return hingeLocalRotation(binds[joint], chain.links[joint], values[begin], out);
+      const xyz = [0, 0, 0]; for (let k = begin; k < rotEnd; k++) xyz[variables[k].axis] = values[k];
       return sphericalLocalRotation(binds[joint], chain.links[joint], xyz, out);
+    }
+    function localTranslation(joint, values, out = [0, 0, 0]) {
+      const begin = jointOffsets[joint], rotEnd = begin + rotationCounts[joint], end = jointOffsets[joint + 1];
+      out[0] = 0; out[1] = 0; out[2] = 0;
+      if (rotEnd === end) return out;
+      for (let k = rotEnd; k < end; k++) {
+        const direction = variables[k].direction, v = values[k];
+        out[0] += direction[0] * v; out[1] += direction[1] * v; out[2] += direction[2] * v;
+      }
+      ikQuatMultiply(binds[joint], chain.links[joint].frame_orientation, frameQ);
+      return ikQuatRotate(frameQ, out, out);
     }
     function maxRotationIncrement(values) {
       let largest = 0;
       for (let i = 0; i < jointCount; i++) {
-        const begin = jointOffsets[i], end = jointOffsets[i + 1];
+        const begin = jointOffsets[i], rotEnd = begin + rotationCounts[i];
+        if (rotEnd === begin) continue;
         let size = Math.abs(values[begin]);
-        if (end - begin > 1) { let squared = 0; for (let k = begin; k < end; k++) squared += values[k] * values[k]; size = Math.sqrt(squared); }
+        if (rotEnd - begin > 1) { let squared = 0; for (let k = begin; k < rotEnd; k++) squared += values[k] * values[k]; size = Math.sqrt(squared); }
         largest = Math.max(largest, size);
       }
       return largest;
+    }
+    function maxTranslationIncrement(values) {
+      // The solver caps the whole chain's translation L2 so several slides cannot each spend a full step.
+      let squared = 0;
+      for (let i = 0; i < jointCount; i++) {
+        const rotEnd = jointOffsets[i] + rotationCounts[i], end = jointOffsets[i + 1];
+        for (let k = rotEnd; k < end; k++) squared += values[k] * values[k];
+      }
+      return Math.sqrt(squared);
     }
     function solve(goal, target, seed = extractSeed()) {
       const settings = chain.solver, characteristic = settings.characteristic_length / IK_PIXELS_PER_BLOCK,
@@ -286,10 +372,10 @@
         scales = settings.variable_scales, positionActive = target.weights.position > 0 && IK_MASK.slice(0, 3).some(k => target.mask[k]);
       const satisfied = r => r[0] <= positionTolerance && r[1] <= orientationTolerance,
         weighted = r => target.weights.position * r[0] ** 2 + target.weights.orientation * (characteristic * r[1]) ** 2;
-      if (seed.length !== n) throw Error(`seed length must equal rotation DOF count (${n})`);
-      if (scales.length !== n) throw Error(`variable_scales length must equal rotation DOF count (${n})`);
+      if (seed.length !== n) throw Error(`seed length must equal DOF count (${n})`);
+      if (scales.length !== n) throw Error(`variable_scales length must equal DOF count (${n})`);
       scales.forEach((v, i) => finite(v, `variable_scales[${i}]`, Number.MIN_VALUE));
-      for (let i = 0; i < n; i++) angles[i] = projectRotationVariable(variables[i], settings.seed_strategy === "bind" ? 0 : seed[i], 0);
+      for (let i = 0; i < n; i++) angles[i] = projectVariable(variables[i], settings.seed_strategy === "bind" ? 0 : seed[i], 0);
       let work = 1, iterations = 0, status = "STALLED";
       evaluate(angles, current); let r = residual(current, goal, target);
       if (satisfied(r)) status = "SATISFIED";
@@ -301,6 +387,11 @@
           if (!target.mask[IK_MASK[k]] || weight <= 0) continue;
           const w = Math.sqrt(weight) * (k < 3 ? 1 : characteristic);
           for (let i = 0; i < n; i++) {
+            if (variables[i].kind === "translation") {
+              // A translation column is a pure line velocity, never a lever arm.
+              row[i] = (k < 3 ? current.axes[i][k] : 0) * scales[i] * w;
+              continue;
+            }
             const axis = current.axes[i], pivot = current.pivots[i];
             for (let c = 0; c < 3; c++) temp[c] = current.position[c] - pivot[c];
             const column = k === 0 ? axis[1] * temp[2] - axis[2] * temp[1] : k === 1 ? axis[2] * temp[0] - axis[0] * temp[2] : k === 2 ? axis[0] * temp[1] - axis[1] * temp[0] : axis[k - 3];
@@ -319,22 +410,53 @@
         for (let i = 0; i < n; i++) { let sum = gradient[i]; for (let k = 0; k < i; k++) sum -= lower[i * n + k] * y[k]; y[i] = sum / lower[i * n + i]; }
         for (let i = n - 1; i >= 0; i--) { let sum = y[i]; for (let k = i + 1; k < n; k++) sum -= lower[k * n + i] * delta[k]; delta[i] = sum / lower[i * n + i]; }
         for (let i = 0; i < n; i++) delta[i] *= scales[i];
-        const largest = maxRotationIncrement(delta);
-        let factor = largest > rotationStep ? rotationStep / largest : 1; temp.fill(0);
-        if (positionActive && translationStep > 0) {
-          for (let i = 0; i < n; i++) { const axis = current.axes[i], pivot = current.pivots[i], x = current.position[0] - pivot[0], Y = current.position[1] - pivot[1], z = current.position[2] - pivot[2];
-            temp[0] += (axis[1] * z - axis[2] * Y) * delta[i]; temp[1] += (axis[2] * x - axis[0] * z) * delta[i]; temp[2] += (axis[0] * Y - axis[1] * x) * delta[i]; }
-          const d = Math.hypot(temp[0], temp[1], temp[2]); if (d > translationStep) factor = Math.min(factor, translationStep / d);
+        const largest = maxRotationIncrement(delta), slide = maxTranslationIncrement(delta);
+        if (!hasTranslation) {
+          let factor = largest > rotationStep ? rotationStep / largest : 1;
+          temp.fill(0);
+          if (positionActive && translationStep > 0) {
+            for (let i = 0; i < n; i++) {
+              const axis = current.axes[i], pivot = current.pivots[i], x = current.position[0] - pivot[0], Y = current.position[1] - pivot[1], z = current.position[2] - pivot[2];
+              temp[0] += (axis[1] * z - axis[2] * Y) * delta[i]; temp[1] += (axis[2] * x - axis[0] * z) * delta[i]; temp[2] += (axis[0] * Y - axis[1] * x) * delta[i];
+            }
+            const d = Math.hypot(temp[0], temp[1], temp[2]); if (d > translationStep) factor = Math.min(factor, translationStep / d);
+          }
+          if (!(factor > 0) || !Number.isFinite(factor) || largest * factor < 1e-9) break;
+          for (let i = 0; i < n; i++) delta[i] *= factor;
+        } else {
+          // Rotation caps per joint L2, translation caps the whole chain L2; the
+          // channels scale separately so max_rotation_step=0 never freezes a slide.
+          const rotationFactor = largest > rotationStep ? rotationStep / largest : 1,
+            translationFactor = slide > translationStep ? translationStep / slide : 1;
+          if (!(rotationFactor > 0) && !(translationFactor > 0)) break;
+          for (let i = 0; i < n; i++) delta[i] *= variables[i].kind === "translation" ? translationFactor : rotationFactor;
+          let fine = 1;
+          temp.fill(0);
+          if (positionActive && translationStep > 0) {
+            for (let i = 0; i < n; i++) {
+              const axis = current.axes[i], deltaI = delta[i];
+              if (variables[i].kind === "translation") {
+                temp[0] += axis[0] * deltaI; temp[1] += axis[1] * deltaI; temp[2] += axis[2] * deltaI;
+                continue;
+              }
+              const pivot = current.pivots[i], x = current.position[0] - pivot[0], Y = current.position[1] - pivot[1], z = current.position[2] - pivot[2];
+              temp[0] += (axis[1] * z - axis[2] * Y) * deltaI; temp[1] += (axis[2] * x - axis[0] * z) * deltaI; temp[2] += (axis[0] * Y - axis[1] * x) * deltaI;
+            }
+            const d = Math.hypot(temp[0], temp[1], temp[2]);
+            if (d > translationStep) fine = translationStep / d;
+            if (!(fine > 0) || !Number.isFinite(fine)) break;
+            if (fine !== 1) for (let i = 0; i < n; i++) delta[i] *= fine;
+          }
+          let step = 0; for (let i = 0; i < n; i++) step = Math.max(step, Math.abs(delta[i]));
+          if (step < 1e-9) break;
         }
-        if (!(factor > 0) || !Number.isFinite(factor) || largest * factor < 1e-9) break;
-        for (let i = 0; i < n; i++) delta[i] *= factor;
         const oldError = weighted(r); let accepted = false;
         for (let attempt = 0; attempt <= 8; attempt++) {
           if (attempt) {
             let step = 0; for (let i = 0; i < n; i++) { delta[i] *= .5; step = Math.max(step, Math.abs(delta[i])); }
             if (step < 1e-9) break;
           }
-          for (let i = 0; i < n; i++) trial[i] = projectRotationVariable(variables[i], angles[i] + delta[i], angles[i]);
+          for (let i = 0; i < n; i++) trial[i] = projectVariable(variables[i], angles[i] + delta[i], angles[i]);
           if (work + 1 > settings.total_step_budget) { status = "BUDGET_EXHAUSTED"; break; }
           work++; evaluate(trial, probe);
           if (positionActive && translationStep > 0 && Math.hypot(probe.position[0] - current.position[0], probe.position[1] - current.position[1], probe.position[2] - current.position[2]) > translationStep * 1.0001) continue;
@@ -349,7 +471,7 @@
       if (status === "SATISFIED") lastValid = Array.from(angles);
       return {status, angles: lastValid?.slice() ?? null, candidate: Array.from(angles), positionResidual: r[0], orientationResidual: r[1], iterations, workUnits: work, position: Array.from(current.position), orientation: Array.from(current.orientation)};
     }
-    return {configure, evaluate, solve, extractSeed, localRotation, maxRotationIncrement, dofCount: n, locals, rootParent, effectorRelative, get lastValid() { return lastValid; }};
+    return {configure, evaluate, solve, extractSeed, localRotation, localTranslation, maxRotationIncrement, maxTranslationIncrement, dofCount: n, locals, rootParent, effectorRelative, get lastValid() { return lastValid; }};
   }
   function identifier(value, path) {
     if (typeof value !== "string" || !value.trim()) throw Error(`${path}: nonempty identifier required`);
@@ -403,7 +525,7 @@
   // variable scale per active DOF (up to three per joint).
   const IK_MAX_HINGES = 32;
   const IK_DOF_AXES = ["x", "y", "z"];
-  const IK_SUPPORTED_TYPES = ["HINGE", "FIXED", "FREE_ROTATION"];
+  const IK_SUPPORTED_TYPES = ["HINGE", "FIXED", "FREE_ROTATION", "PRISMATIC"];
   function ikFrameAxisIndex(axis) {
     if (!Array.isArray(axis) || axis.length !== 3) return -1;
     for (let index = 0; index < 3; index++) {
@@ -430,10 +552,19 @@
     if (joint.dof?.rotation)
       return IK_DOF_AXES.map(key => joint.dof.rotation[key]?.state ?? "LOCKED");
     if (joint.dof) return ["LOCKED", "LOCKED", "LOCKED"];
-    if (joint.type === "FIXED") return ["LOCKED", "LOCKED", "LOCKED"];
+    if (joint.type === "FIXED" || joint.type === "PRISMATIC") return ["LOCKED", "LOCKED", "LOCKED"];
     if (joint.type === "FREE_ROTATION") return ["FREE", "FREE", "FREE"];
     const index = ikDisplayAxisIndex(joint);
     return IK_DOF_AXES.map((_, i) => i === index ? "LIMITED" : "LOCKED");
+  }
+  function ikTranslationDofStates(joint) {
+    if (joint.dof?.translation)
+      return IK_DOF_AXES.map(key => joint.dof.translation[key]?.state ?? "LOCKED");
+    if (!joint.dof && joint.type === "PRISMATIC") {
+      const index = ikDisplayAxisIndex(joint);
+      return IK_DOF_AXES.map((_, i) => i === index ? "LIMITED" : "LOCKED");
+    }
+    return ["LOCKED", "LOCKED", "LOCKED"];
   }
   function ikRotationDofCount(joint) {
     if (joint.dof != null) {
@@ -442,23 +573,38 @@
       return IK_DOF_AXES.reduce((count, key) =>
         count + (rotation[key]?.state && rotation[key].state !== "LOCKED" ? 1 : 0), 0);
     }
-    if (joint.type === "FIXED") return 0;
+    if (joint.type === "FIXED" || joint.type === "PRISMATIC") return 0;
     if (joint.type === "FREE_ROTATION") return 3;
     return 1;
   }
+  function ikTranslationDofCount(joint) {
+    return ikTranslationDofStates(joint).filter(state => state !== "LOCKED").length;
+  }
+  // variable_scales, seeds and DLS buffers all size by rotation + translation.
+  function ikJointVariableCount(joint) {
+    return ikRotationDofCount(joint) + ikTranslationDofCount(joint);
+  }
   function ikJointPreset(joint) {
+    const rotationStates = ikJointDofStates(joint), translationStates = ikTranslationDofStates(joint),
+      anyTranslation = translationStates.some(state => state !== "LOCKED");
     if (!joint.dof) {
       if (joint.type === "FIXED") return "fixed";
       if (joint.type === "FREE_ROTATION") return "free";
+      if (joint.type === "PRISMATIC") return "prismatic";
       return "hinge";
     }
-    if (!joint.dof.rotation) return "fixed";
-    const states = IK_DOF_AXES.map(key => joint.dof.rotation[key]?.state ?? "LOCKED");
-    if (states.every(state => state === "LOCKED")) return "fixed";
-    if (states.every(state => state === "FREE") && joint.type === "FREE_ROTATION") return "free";
+    if (joint.type === "PRISMATIC") {
+      const index = ikFrameAxisIndex(joint.axis), active = [];
+      translationStates.forEach((state, i) => { if (state !== "LOCKED") active.push({ state, i }); });
+      if (active.length === 1 && active[0].state === "LIMITED" && active[0].i === index &&
+        rotationStates.every(state => state === "LOCKED")) return "prismatic";
+    }
+    if (anyTranslation) return "custom";
+    if (rotationStates.every(state => state === "LOCKED")) return "fixed";
+    if (rotationStates.every(state => state === "FREE") && joint.type === "FREE_ROTATION") return "free";
     if (joint.type === "HINGE") {
       const index = ikFrameAxisIndex(joint.axis), active = [];
-      states.forEach((state, i) => { if (state !== "LOCKED") active.push({ state, i }); });
+      rotationStates.forEach((state, i) => { if (state !== "LOCKED") active.push({ state, i }); });
       if (active.length === 1 && active[0].state === "LIMITED" && active[0].i === index) return "hinge";
     }
     return "custom";
@@ -473,6 +619,7 @@
   }
   function ikEnsureRotationDof(joint) {
     if (joint.dof?.rotation) return joint.dof.rotation;
+    if (joint.type === "PRISMATIC" && !joint.dof?.translation) ikEnsureTranslationDof(joint);
     const states = ikJointDofStates(joint), rotation = {};
     IK_DOF_AXES.forEach((key, i) => {
       if (states[i] === "LIMITED")
@@ -492,9 +639,47 @@
     }
     return undefined;
   }
+  function ikEnsureTranslationDof(joint) {
+    if (joint.dof?.translation) return joint.dof.translation;
+    if (joint.type === "HINGE" && !joint.dof?.rotation) ikEnsureRotationDof(joint);
+    const states = ikTranslationDofStates(joint), translation = {},
+      lower = Number.isFinite(joint.min) ? joint.min : -16,
+      upper = Number.isFinite(joint.max) ? joint.max : 16;
+    IK_DOF_AXES.forEach((key, i) => {
+      translation[key] = states[i] === "LIMITED" ? ikNormalizeLimited(lower, upper, false) : { state: states[i] };
+    });
+    if (joint.dof) joint.dof.translation = translation;
+    else joint.dof = { translation };
+    delete joint.min; delete joint.max;
+    return translation;
+  }
   function ikSetJointPreset(joint, preset) {
     if (preset === "custom") { ikEnsureRotationDof(joint); return; }
+    if (preset === "prismatic") {
+      const wasPrismatic = joint.type === "PRISMATIC";
+      let index = ikFrameAxisIndex(joint.axis);
+      if (index < 0) {
+        joint.axis = [0, 0, 1];
+        index = 2;
+      }
+      delete joint.reference_direction;
+      joint.type = "PRISMATIC";
+      if (joint.reference === undefined) joint.reference = "BIND";
+      const previous = joint.dof?.translation,
+        existing = previous && IK_DOF_AXES.map(key => previous[key]).find(axis => axis?.state === "LIMITED"),
+        // Legacy scalar limits are pixel only for a PRISMATIC input; rotation degrees never become pixels.
+        fallback = wasPrismatic ? [joint.min ?? -16, joint.max ?? 16] : [-16, 16],
+        limit = ikNormalizeLimited(existing ? existing.min : fallback[0], existing ? existing.max : fallback[1], false),
+        translation = {}, rotation = {};
+      IK_DOF_AXES.forEach((key, i) => { translation[key] = i === index ? limit : { state: "LOCKED" }; });
+      IK_DOF_AXES.forEach(key => { rotation[key] = { state: "LOCKED" }; });
+      if (joint.dof) { joint.dof.translation = translation; joint.dof.rotation = rotation; }
+      else joint.dof = { rotation, translation };
+      delete joint.min; delete joint.max;
+      return;
+    }
     const previous = joint.dof?.rotation;
+    if (joint.dof) delete joint.dof.translation;
     if (preset === "hinge") {
       let index = ikFrameAxisIndex(joint.axis);
       if (index < 0) {
@@ -528,16 +713,19 @@
   function ikSetJointAxis(joint, axis) {
     const previousIndex = ikFrameAxisIndex(joint.axis), nextIndex = ikFrameAxisIndex(axis);
     joint.axis = axis.slice();
-    const rotation = joint.dof?.rotation;
-    if (!rotation || nextIndex < 0 || previousIndex === nextIndex) return;
-    const active = IK_DOF_AXES
-      .map((key, i) => ({ axis: rotation[key], i }))
-      .filter(entry => entry.axis?.state && entry.axis.state !== "LOCKED");
-    if (active.length !== 1) return;
-    const from = IK_DOF_AXES[active[0].i], to = IK_DOF_AXES[nextIndex];
-    if (from === to) return;
-    rotation[to] = rotation[from];
-    rotation[from] = { state: "LOCKED" };
+    if (nextIndex < 0 || previousIndex === nextIndex) return;
+    const move = (axes) => {
+      if (!axes) return;
+      const active = IK_DOF_AXES
+        .map((key, i) => ({ axis: axes[key], i }))
+        .filter(entry => entry.axis?.state && entry.axis.state !== "LOCKED");
+      if (active.length !== 1) return;
+      const from = IK_DOF_AXES[active[0].i], to = IK_DOF_AXES[nextIndex];
+      if (from === to) return;
+      axes[to] = axes[from];
+      axes[from] = { state: "LOCKED" };
+    };
+    move(joint.type === "PRISMATIC" ? joint.dof?.translation : joint.dof?.rotation);
   }
   function ikSetAxisState(joint, key, state) {
     const rotation = ikEnsureRotationDof(joint), axis = rotation[key] || { state: "LOCKED" };
@@ -548,14 +736,13 @@
         max: Number.isFinite(axis.max) ? axis.max : 180,
       };
     else rotation[key] = { state };
-    if (joint.type === "HINGE") {
-      const states = IK_DOF_AXES.map(k => rotation[k].state),
-        active = states.map((value, i) => ({ value, i })).filter(entry => entry.value !== "LOCKED"),
-        frameAxis = ikFrameAxisIndex(joint.axis);
-      if (active.length > 1 || (active.length === 1 && active[0].i !== frameAxis)) {
-        joint.type = "FREE_ROTATION";
-        delete joint.axis; delete joint.reference_direction;
-      }
+    if (joint.type !== "HINGE") return;
+    const states = IK_DOF_AXES.map(k => rotation[k].state),
+      active = states.map((value, i) => ({ value, i })).filter(entry => entry.value !== "LOCKED"),
+      frameAxis = ikFrameAxisIndex(joint.axis);
+    if (active.length > 1 || (active.length === 1 && active[0].i !== frameAxis)) {
+      joint.type = "FREE_ROTATION";
+      delete joint.axis; delete joint.reference_direction;
     }
   }
   function ikSetAxisLimit(joint, key, field, value) {
@@ -567,14 +754,41 @@
     if (joint.type === "HINGE" && IK_DOF_AXES.indexOf(key) === ikDisplayAxisIndex(joint))
       joint[field] = value;
   }
+  function ikSetTranslationState(joint, key, state) {
+    const translation = ikEnsureTranslationDof(joint), axis = translation[key] || { state: "LOCKED" };
+    if (state === "LIMITED")
+      translation[key] = {
+        state: "LIMITED",
+        min: Number.isFinite(axis.min) ? axis.min : -16,
+        max: Number.isFinite(axis.max) ? axis.max : 16,
+      };
+    else translation[key] = { state };
+    if (joint.type !== "PRISMATIC") return;
+    const states = IK_DOF_AXES.map(k => translation[k].state),
+      active = states.map((value, i) => ({ value, i })).filter(entry => entry.value !== "LOCKED"),
+      frameAxis = ikFrameAxisIndex(joint.axis);
+    if (active.length !== 1 || active[0].i !== frameAxis || active[0].value !== "LIMITED") {
+      joint.type = "FREE_ROTATION";
+      delete joint.axis; delete joint.reference_direction;
+    }
+  }
+  function ikSetTranslationLimit(joint, key, field, value) {
+    if (joint.dof?.translation) {
+      const axis = joint.dof.translation[key];
+      if (axis?.state === "LIMITED") axis[field] = value;
+      return;
+    }
+    if (joint.type === "PRISMATIC" && IK_DOF_AXES.indexOf(key) === ikDisplayAxisIndex(joint))
+      joint[field] = value;
+  }
   function ikResizeVariableScales(chain, previousCounts) {
     if (!Array.isArray(chain.solver?.variable_scales)) return;
-    const old = previousCounts || chain.links.map(joint => ikRotationDofCount(joint)),
+    const old = previousCounts || chain.links.map(joint => ikJointVariableCount(joint)),
       oldScales = chain.solver.variable_scales, next = [];
     let offset = 0;
     chain.links.forEach((joint, index) => {
-      const before = old[index] ?? ikRotationDofCount(joint),
-        after = ikRotationDofCount(joint),
+      const before = old[index] ?? ikJointVariableCount(joint),
+        after = ikJointVariableCount(joint),
         segment = oldScales.slice(offset, offset + before);
       while (segment.length < after) segment.push(1);
       next.push(...segment.slice(0, after));
@@ -586,16 +800,24 @@
     for (const chain of asset.chains) for (const [index, joint] of chain.links.entries()) {
       const path = `ik.asset.chains.${chain.id}.links[${index}] (${joint.role})`;
       if (!joint.dof) {
-        if (joint.type === "HINGE" || joint.type === "FREE_ROTATION") continue;
+        if (joint.type === "HINGE" || joint.type === "FREE_ROTATION" || joint.type === "PRISMATIC") continue;
         if (joint.type === "FIXED") return `${path}: 三轴旋转均 LOCKED（FIXED），不参与求解`;
         return `${path}: 不支持的关节类型 ${joint.type}`;
       }
-      if (joint.dof.translation) return `${path}: translation DOF 尚未支持预览`;
+      const translation = joint.dof.translation;
+      if (translation && IK_DOF_AXES.some(key => translation[key]?.state === "FREE"))
+        return `${path}: translation FREE 尚未支持预览`;
       const rotation = joint.dof.rotation;
       const active = rotation
         ? IK_DOF_AXES.map(key => ({ key, axis: rotation[key] })).filter(entry => entry.axis && entry.axis.state !== "LOCKED")
         : [];
-      if (!active.length) return `${path}: 三轴旋转均 LOCKED（FIXED），不参与求解`;
+      const slides = translation
+        ? IK_DOF_AXES.map(key => translation[key]).filter(axis => axis && axis.state !== "LOCKED")
+        : [];
+      if (!active.length && !slides.length)
+        return translation
+          ? `${path}: 旋转与平移均 LOCKED，不参与求解`
+          : `${path}: 三轴旋转均 LOCKED（FIXED），不参与求解`;
     }
     return null;
   }
@@ -930,7 +1152,7 @@
         if (driven.has(joint.role)) throw Error(`${field}.role: driven role shared across chains`);
         driven.add(joint.role);
         if (!IK_SUPPORTED_TYPES.includes(joint.type))
-          throw Error(`${field}.type: only HINGE, FIXED, FREE_ROTATION are supported`);
+          throw Error(`${field}.type: only HINGE, FIXED, FREE_ROTATION, PRISMATIC are supported`);
         const hasDof = joint.dof !== undefined && joint.dof !== null;
         if (hasDof) {
           if (Object.prototype.hasOwnProperty.call(joint, "min") || Object.prototype.hasOwnProperty.call(joint, "max"))
@@ -963,10 +1185,24 @@
             }
             if (active > 1)
               throw Error(`${field}.dof.rotation: HINGE dof requires a single unlocked rotation axis`);
+          } else if (joint.type === "PRISMATIC") {
+            if (joint.axis === undefined)
+              throw Error(`${field}.axis: dof requires a signed joint-frame X/Y/Z axis (axis 不匹配)`);
+            unitVector(joint.axis, `${field}.axis`);
+            const frameAxis = ikFrameAxisIndex(joint.axis);
+            if (frameAxis < 0)
+              throw Error(`${field}.axis: dof requires a signed joint-frame X/Y/Z axis (axis 不匹配)`);
+            if (joint.reference_direction !== undefined)
+              throw Error(`${field}.reference_direction: PRISMATIC does not use reference_direction`);
+            const translation = joint.dof.translation;
+            if (translation) for (let index = 0; index < 3; index++) {
+              if (translation[IK_DOF_AXES[index]].state !== "LOCKED" && index !== frameAxis)
+                throw Error(`${field}.axis: axis does not match the unlocked translation DOF axis (axis 不匹配)`);
+            }
           } else {
             for (const key of ["axis", "reference_direction"])
               if (Object.prototype.hasOwnProperty.call(joint, key))
-                throw Error(`${field}.${key}: explicit dof uses joint-frame axes; preset axis fields require HINGE`);
+                throw Error(`${field}.${key}: explicit dof uses joint-frame axes; preset axis fields require HINGE or PRISMATIC`);
           }
         } else if (joint.type === "HINGE") {
           if (joint.reference !== "BIND") throw Error(`${field}.reference: only BIND supported`);
@@ -975,6 +1211,18 @@
           if (Math.abs(dot(joint.axis, joint.reference_direction)) > 1e-5) throw Error(`${field}.reference_direction: must be orthogonal to axis`);
           finite(joint.min, `${field}.min`); finite(joint.max, `${field}.max`);
           if (joint.min > joint.max) throw Error(`${field}.min/max: min must be <= max`);
+        } else if (joint.type === "PRISMATIC") {
+          if (joint.reference !== "BIND") throw Error(`${field}.reference: only BIND supported`);
+          unitVector(joint.frame_orientation, `${field}.frame_orientation`, 4);
+          unitVector(joint.axis, `${field}.axis`);
+          if (ikFrameAxisIndex(joint.axis) < 0)
+            throw Error(`${field}.axis: PRISMATIC preset requires a signed joint-frame X/Y/Z axis (axis 不匹配)`);
+          if (Object.prototype.hasOwnProperty.call(joint, "reference_direction"))
+            throw Error(`${field}.reference_direction: PRISMATIC does not use reference_direction`);
+          finite(joint.min, `${field}.min`); finite(joint.max, `${field}.max`);
+          if (joint.min > 0 || joint.max < 0)
+            throw Error(`${field}: translation limits must contain zero and satisfy min <= 0 <= max`);
+          if (joint.min >= joint.max) throw Error(`${field}: translation limits must satisfy min < max`);
         } else {
           unitVector(joint.frame_orientation, `${field}.frame_orientation`, 4);
           if (Object.prototype.hasOwnProperty.call(joint, "min") || Object.prototype.hasOwnProperty.call(joint, "max"))
@@ -1001,9 +1249,9 @@
         finite(s[key], `${sp}.${key}`, 1, 2147483647);
         if (!Number.isInteger(s[key])) throw Error(`${sp}.${key}: integer required`);
       }
-      const rotationCount = c.links.reduce((sum, joint) => sum + ikRotationDofCount(joint), 0);
-      if (!Array.isArray(s.variable_scales) || s.variable_scales.length !== rotationCount)
-        throw Error(`${sp}.variable_scales: one scale per active rotation DOF required (${rotationCount})`);
+      const variableCount = c.links.reduce((sum, joint) => sum + ikJointVariableCount(joint), 0);
+      if (!Array.isArray(s.variable_scales) || s.variable_scales.length !== variableCount)
+        throw Error(`${sp}.variable_scales: one scale per active rotation and translation DOF required (${variableCount})`);
       s.variable_scales.forEach((v, i) => finite(v, `${sp}.variable_scales[${i}]`, Number.MIN_VALUE, 1e30));
       if (!["current", "bind", "previous"].includes(s.seed_strategy)) throw Error(`${sp}.seed_strategy: current / bind / previous required`);
     }
@@ -1626,8 +1874,10 @@
     createIkAsset, appendIkChain, removeIkChain, appendIkChainLink, removeIkChainLink,
     appendIkTarget, removeIkTarget, ikContextMenu, ikAddMenuItems, IK_MAX_HINGES,
     collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
-    ikFrameAxisIndex, ikJointDofStates, ikJointPreset, ikRotationDofCount,
-    ikPreviewRejectReason, ikPreviewChain,
+    ikFrameAxisIndex, ikJointDofStates, ikTranslationDofStates, ikJointPreset, ikRotationDofCount,
+    ikTranslationDofCount, ikJointVariableCount, ikTranslationVariables, ikJointVariables,
+    ikPreviewRejectReason, ikPreviewChain, ikSetJointPreset, ikSetAxisState, ikSetAxisLimit,
+    ikSetTranslationState, ikSetTranslationLimit, ikSetJointAxis, ikResizeVariableScales,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
     IK_PIXELS_PER_BLOCK, projectHingeAngle, hingeLocalRotation, extractHingeAngle, createDlsRuntime,
     projectSphericalAngles, sphericalLocalRotation, extractSphericalAngles,
@@ -3054,19 +3304,21 @@
             };
             const presetOptions = {
               hinge: { name: "HINGE", icon: "360" },
+              prismatic: { name: "PRISMATIC", icon: "open_in_full" },
               fixed: { name: "FIXED", icon: "block" },
               free: { name: "FREE", icon: "open_with" },
               custom: { name: "自定义", icon: "tune" },
             };
             const dofStates = ikJointDofStates(joint);
+            const translationStates = ikTranslationDofStates(joint);
             const withScales = (fn) => {
-              const previousCounts = c.links.map((link) => ikRotationDofCount(link));
+              const previousCounts = c.links.map((link) => ikJointVariableCount(link));
               fn();
               ikResizeVariableScales(c, previousCounts);
             };
             const jointFields = [];
-            if (joint.dof?.translation !== undefined) {
-              const unsupportedTitle = "translation 已原样保留；当前版本不求解平移 DOF，也不会丢弃该字段。";
+            if (translationStates.includes("FREE")) {
+              const unsupportedTitle = "FREE 平移已原样保留；游戏侧 bind 暂不支持 FREE 平移，也不会丢弃该字段。";
               jointFields.push(
                 h("div", {
                   class: "kasuga-field",
@@ -3083,10 +3335,11 @@
                 ikJointPreset(joint),
                 (value) => withScales(() => ikSetJointPreset(joint, value)),
                 presetOptions,
-                "展开为显式 dof：HINGE 一轴限位+两轴锁死并对应 axis；FIXED 三轴锁死（游戏运行时拒绝求解）；FREE 三轴自由；自定义逐轴设定。",
+                "展开为显式 dof：HINGE 一轴旋转限位+两轴锁死并对应 axis；PRISMATIC 一轴平移限位+两轴锁死并对应 axis；FIXED 三轴锁死（游戏运行时拒绝求解）；FREE 三轴自由；自定义逐轴设定。",
               ),
             );
-            if (dofStates.every((state) => state === "LOCKED")) {
+            if (dofStates.every((state) => state === "LOCKED") &&
+                translationStates.every((state) => state === "LOCKED")) {
               const fixedTitle = "三轴全 LOCKED 等于 FIXED；游戏运行时会拒绝该关节参与求解。";
               jointFields.push(
                 h("div", {
@@ -3100,7 +3353,7 @@
                 ]),
               );
             }
-            if (joint.type === "HINGE") {
+            if (joint.type === "HINGE" || joint.type === "PRISMATIC") {
               jointFields.push(
                 field(
                   "轴预设",
@@ -3119,16 +3372,19 @@
                   0.01,
                   "单位向量",
                 ),
-                vectorField(
-                  "reference_direction",
-                  joint.reference_direction,
-                  (value) => {
-                    joint.reference_direction = value;
-                  },
-                  0.01,
-                  "单位向量，且与 axis 正交",
-                ),
               );
+              if (joint.type === "HINGE")
+                jointFields.push(
+                  vectorField(
+                    "reference_direction",
+                    joint.reference_direction,
+                    (value) => {
+                      joint.reference_direction = value;
+                    },
+                    0.01,
+                    "单位向量，且与 axis 正交",
+                  ),
+                );
             }
             jointFields.push(
               rotationField(
@@ -3178,6 +3434,54 @@
                   `旋转 ${letter} max / °`,
                   !limited,
                   `旋转 ${letter} max`,
+                ),
+              );
+            });
+            const translationStateOptions = {
+              LIMITED: { name: "限位", icon: "linear_scale" },
+              LOCKED: { name: "锁死", icon: "lock" },
+            };
+            IK_DOF_AXES.forEach((axisKey, axisIndex) => {
+              const letter = axisKey.toUpperCase(),
+                state = translationStates[axisIndex],
+                limited = state === "LIMITED",
+                options = state === "FREE"
+                  ? { FREE: { name: "自由（未支持）", icon: "lock_open" }, ...translationStateOptions }
+                  : translationStateOptions,
+                axisLimit = (prop) => {
+                  if (joint.dof?.translation) {
+                    const value = joint.dof.translation[axisKey]?.[prop];
+                    return joint.dof.translation[axisKey]?.state === "LIMITED" && Number.isFinite(value) ? value : 0;
+                  }
+                  if (joint.type === "PRISMATIC" && axisIndex === ikDisplayAxisIndex(joint))
+                    return Number.isFinite(joint[prop]) ? joint[prop] : 0;
+                  return 0;
+                };
+              jointFields.push(
+                field(
+                  `平移 ${letter}`,
+                  state,
+                  (value) => withScales(() => ikSetTranslationState(joint, axisKey, value)),
+                  options,
+                  "LIMITED 限位 / LOCKED 锁死；相对 BIND，沿关节帧轴，单位 pixel。FREE 平移游戏侧暂不支持，故不提供。",
+                ),
+                field(
+                  "min",
+                  axisLimit("min"),
+                  (value) => ikSetTranslationLimit(joint, axisKey, "min", value),
+                  undefined,
+                  `平移 ${letter} min / px`,
+                  !limited,
+                  `平移 ${letter} min`,
+                ),
+                field(
+                  "max",
+                  axisLimit("max"),
+                  (value) => ikSetTranslationLimit(joint, axisKey, "max", value),
+                  undefined,
+                  `平移 ${letter} max / px`,
+                  !limited,
+                  `平移 ${letter} max`,
                 ),
               );
             });
@@ -5128,6 +5432,7 @@
         }
         if (!obj.position.equals(pose.appliedP)) {
           pose.baseP.copy(obj.position);
+          if (pose.correctionP) obj.position.add(pose.correctionP);
           pose.appliedP.copy(obj.position);
         }
         poses.set(obj, pose);
@@ -5149,7 +5454,7 @@
           target = ik.asset.targets.find(t => t.id === effective.target_id), goalObject = groups.get(ik.role_bindings[target.source_role])?.mesh;
         if (!tip || !goalObject || links.some(g => !g?.mesh)) { preview.validationError = "IK role 绑定的 Group 已不存在"; continue; }
         const key = links.map(g => g.uuid).join(":") + ":" + ik.role_bindings[effective.effector_role] +
-          ":" + effective.links.map(j => ikRotationVariables(j).map(v => v.axis).join(",")).join(":");
+          ":" + effective.links.map(j => ikJointVariables(j).map(v => v.kind[0] + v.axis).join(",")).join(":");
         let entry = runtimes.get(effective.id);
         if (!entry || entry.key !== key) {
           const locals = links.map(g => ({position: g.mesh.position.toArray().map(v => v / IK_PIXELS_PER_BLOCK), orientation: bindRotations.get(g.uuid).slice(), scale: g.mesh.scale.x}));
@@ -5167,7 +5472,7 @@
         const inputs = links.map((g, i) => {
           const obj = g.mesh, local = runtime.locals[i];
           local.position = obj.position.toArray().map(v => v / IK_PIXELS_PER_BLOCK); local.orientation = obj.quaternion.toArray(); local.scale = obj.scale.x;
-          const input = obj.quaternion.clone(); if (entry.corrections) input.multiply(entry.corrections[i]);
+          const input = obj.quaternion.clone(); if (entry.corrections) input.multiply(entry.corrections[i].quaternion);
           return input.toArray();
         });
         // Keep single-axis zero-seed extraction unchanged; spherical seeds retain their Euler branch.
@@ -5190,14 +5495,25 @@
         if (result.angles) {
           // COMPOSE: base * inverse(base) * desired. Store only committed corrections.
           const corrections = links.map((g, i) => {
+            const pose = poses.get(g.mesh);
             const desired = new THREE.Quaternion().fromArray(runtime.localRotation(i, result.angles));
             const correction = g.mesh.quaternion.clone().invert().multiply(desired);
-            g.mesh.quaternion.multiply(correction); g.mesh.updateMatrixWorld(true); return correction;
+            g.mesh.quaternion.multiply(correction);
+            // The local slide is authored in block units; mesh position is pixel.
+            const offset = new THREE.Vector3().fromArray(runtime.localTranslation(i, result.angles)).multiplyScalar(IK_PIXELS_PER_BLOCK);
+            if (pose) { g.mesh.position.copy(pose.baseP).add(offset); pose.correctionP = offset; }
+            g.mesh.updateMatrixWorld(true); return {quaternion: correction, offset};
           });
           if (result.status === "SATISFIED") entry.corrections = corrections;
           else if (entry.corrections) {
             // Failure replays the last committed correction; changed axes/limits cannot reinterpret it.
-            links.forEach((g, i) => {g.mesh.quaternion.copy(poses.get(g.mesh).baseQ).multiply(entry.corrections[i]); g.mesh.updateMatrixWorld(true);});
+            links.forEach((g, i) => {
+              const pose = poses.get(g.mesh);
+              g.mesh.quaternion.copy(pose.baseQ).multiply(entry.corrections[i].quaternion);
+              g.mesh.position.copy(pose.baseP).add(entry.corrections[i].offset);
+              pose.correctionP = entry.corrections[i].offset;
+              g.mesh.updateMatrixWorld(true);
+            });
           }
         }
         if (result.status !== "SATISFIED") {

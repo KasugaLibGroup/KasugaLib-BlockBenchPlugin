@@ -215,7 +215,7 @@ test("lib IK validation names chain fields and rejects unsupported or malformed 
     [d => d.ik.asset.chains[0].links[0].min = 181, /chains.arm.links\[0\].*min\/max/],
     [d => d.ik.asset.chains[0].links[0].axis = [0, 2, 0], /chains.arm.links\[0\].*axis.*normalized/],
     [d => d.ik.asset.chains[0].links[0].reference_direction = [0, 1, 0], /reference_direction.*orthogonal/],
-    [d => d.ik.asset.chains[0].links[0].type = "PRISMATIC", /type.*HINGE/],
+    [d => d.ik.asset.chains[0].links[0].type = "SWING_TWIST", /type.*HINGE/],
     [d => d.ik.asset.chains[0].links[0].type = "ROTOR", /type.*HINGE/],
     [d => d.ik.asset.chains[0].links[0].reference = "INPUT", /reference.*BIND/],
     [d => d.ik.asset.chains[0].terminal_joint = {}, /terminal_joint.*unsupported/],
@@ -706,6 +706,19 @@ function axisFields(row, axis) {
     maxInput: limit("max").querySelectorAll("input")[0],
   };
 }
+function translationFields(row, axis) {
+  const fields = row.querySelectorAll("div").filter((node) => (node.className || "").includes("kasuga-field"));
+  const state = fields.find((node) => node.querySelectorAll("label").some((label) => label.textContent === "平移 " + axis));
+  const limit = (kind) => fields.find((node) => node.querySelectorAll("label").some((label) =>
+    label.textContent === kind && (label.title || "").startsWith("平移 " + axis + " ")));
+  return {
+    select: state.querySelectorAll(".bb-select")[0],
+    minField: limit("min"), maxField: limit("max"),
+    minInput: limit("min").querySelectorAll("input")[0],
+    maxInput: limit("max").querySelectorAll("input")[0],
+    minTitle: limit("min").querySelectorAll("label")[0].title,
+  };
+}
 function presetControl(row) {
   return row.querySelectorAll("label").find((label) => label.textContent === "预设")
     .parentNode.querySelectorAll(".bb-select")[0];
@@ -800,6 +813,105 @@ test("manual axis edit flips the preset to custom and supports FREE/FIXED preset
   assert.ok(row4.querySelectorAll("div").some((n) => n.dataset.warning === "ik-fixed"));
 });
 
+test("joint translation controls write LIMITED pixel limits and resize variable_scales", () => {
+  const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
+  h.api.renderLibIk(root);
+  const jointRow = () => root.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  const row = jointRow(), x = translationFields(row, "X");
+  assert.equal(x.select.value, "LOCKED");
+  assert.deepEqual(Object.keys(x.select.data.props.options), ["LIMITED", "LOCKED"]);
+  assert.match(x.minTitle, /px/);
+  assert.equal(x.minInput.disabled, true);
+  x.select.value = "LIMITED"; x.select.oninput();
+  setValue(translationFields(row, "X").minInput, "-8");
+  setValue(translationFields(row, "X").maxInput, "24");
+  root.querySelector("form").onsubmit({ preventDefault() {} });
+  let captured = copy(h.api.capture()).ik, link = captured.asset.chains[0].links[0];
+  assert.deepEqual(link.dof.translation.x, { state: "LIMITED", min: -8, max: 24 });
+  assert.equal(link.dof.translation.y.state, "LOCKED");
+  assert.deepEqual(copy(link.dof.rotation), {
+    x: { state: "LOCKED" }, y: { state: "LIMITED", min: -180, max: 180 }, z: { state: "LOCKED" },
+  });
+  assert.deepEqual(copy(captured.asset.chains[0].solver.variable_scales), [1, 1, 1, 1, 1, 1, 1]);
+  assert.deepEqual(copy(core.validateIk(captured, f.data.bones)), captured);
+  assert.equal(core.ikPreviewRejectReason(captured.asset), null);
+  assert.equal(core.ikJointPreset(link), "custom");
+  // Adding a second translation axis grows the shared scale array again.
+  const root2 = new Node("section"); h.api.renderLibIk(root2);
+  const row2 = root2.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  const y = translationFields(row2, "Y");
+  y.select.value = "LIMITED"; y.select.oninput();
+  root2.querySelector("form").onsubmit({ preventDefault() {} });
+  captured = copy(h.api.capture()).ik;
+  assert.deepEqual(copy(captured.asset.chains[0].solver.variable_scales), [1, 1, 1, 1, 1, 1, 1, 1]);
+  // Locking both translation axes returns to the original rotation-only count.
+  const root3 = new Node("section"); h.api.renderLibIk(root3);
+  const row3 = root3.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  for (const axis of ["X", "Y"]) {
+    const control = translationFields(row3, axis).select;
+    control.value = "LOCKED"; control.oninput();
+  }
+  root3.querySelector("form").onsubmit({ preventDefault() {} });
+  captured = copy(h.api.capture()).ik;
+  assert.deepEqual(copy(captured.asset.chains[0].solver.variable_scales), [1, 1, 1, 1, 1, 1]);
+  assert.equal(core.ikJointPreset(captured.asset.chains[0].links[0]), "hinge");
+  // Authored bounds still obey the shared translation interval rules.
+  const bad = copy(captured); bad.asset.chains[0].links[0].dof.translation.x = { state: "LIMITED", min: 10, max: 30 };
+  assert.throws(() => core.validateIk(bad, f.data.bones), /LIMITED bounds must contain zero/);
+});
+
+test("PRISMATIC preset maps to one LIMITED translation axis and validates axis consistency", () => {
+  const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
+  h.api.renderLibIk(root);
+  const row = root.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  const preset = presetControl(row);
+  assert.ok(Object.keys(preset.data.props.options).includes("prismatic"));
+  preset.value = "prismatic"; preset.oninput();
+  root.querySelector("form").onsubmit({ preventDefault() {} });
+  const captured = copy(h.api.capture()), link = captured.ik.asset.chains[0].links[0];
+  assert.equal(link.type, "PRISMATIC");
+  assert.deepEqual(copy(link.axis), [0, 1, 0]);
+  assert.deepEqual(copy(link.dof.rotation), {
+    x: { state: "LOCKED" }, y: { state: "LOCKED" }, z: { state: "LOCKED" },
+  });
+  assert.deepEqual(copy(link.dof.translation), {
+    x: { state: "LOCKED" }, y: { state: "LIMITED", min: -16, max: 16 }, z: { state: "LOCKED" },
+  });
+  assert.deepEqual(copy(captured.ik.asset.chains[0].solver.variable_scales), [1, 1, 1, 1, 1, 1]);
+  assert.deepEqual(copy(core.validateIk(captured.ik, f.data.bones)), captured.ik);
+  assert.equal(core.ikPreviewRejectReason(captured.ik.asset), null);
+  assert.equal(core.ikJointPreset(link), "prismatic");
+  assert.equal("reference_direction" in link, false);
+  // The axis sign is only for hinge-style consistency; the frame axis itself must match.
+  const flipped = copy(captured.ik); flipped.asset.chains[0].links[0].axis = [0, -1, 0];
+  assert.deepEqual(copy(core.validateIk(flipped, f.data.bones)), flipped);
+  const mismatch = copy(captured.ik);
+  mismatch.asset.chains[0].links[0].dof.translation.x = LIMITED(-16, 16);
+  assert.throws(() => core.validateIk(mismatch, f.data.bones), /axis does not match the unlocked translation DOF axis/);
+  // Explicit rotation DOFs stay independent of the PRISMATIC slide axis.
+  const rotated = copy(captured.ik);
+  rotated.asset.chains[0].links[0].dof.rotation.z = LIMITED(-30, 30);
+  rotated.asset.chains[0].solver.variable_scales.push(1);
+  assert.deepEqual(copy(core.validateIk(rotated, f.data.bones)), rotated);
+});
+test("legacy PRISMATIC scalar limits stay pixel and must contain zero", () => {
+  const f = fixture();
+  const link = f.data.ik.asset.chains[0].links[0];
+  const withReference = copy(f.data.ik);
+  withReference.asset.chains[0].links[0].type = "PRISMATIC";
+  assert.throws(() => core.validateIk(withReference, f.data.bones), /PRISMATIC does not use reference_direction/);
+  link.type = "PRISMATIC"; link.min = -16; link.max = 16;
+  delete link.reference_direction;
+  assert.deepEqual(copy(core.validateIk(f.data.ik, f.data.bones)), f.data.ik);
+  assert.equal(core.ikJointVariableCount(link), 1);
+  assert.equal(core.ikRotationDofCount(link), 0);
+  assert.equal(core.ikPreviewRejectReason(f.data.ik.asset), null);
+  const shifted = copy(f.data.ik); shifted.asset.chains[0].links[0].min = 10;
+  assert.throws(() => core.validateIk(shifted, f.data.bones), /translation limits must contain zero/);
+  const skewed = copy(f.data.ik); skewed.asset.chains[0].links[0].axis = [0.6, 0.8, 0];
+  assert.throws(() => core.validateIk(skewed, f.data.bones), /signed joint-frame X\/Y\/Z axis/);
+});
+
 test("dof validation rejects scalar coexistence, axis mismatch, bad reference and FREE/LOCKED bounds", () => {
   const withDof = (change) => { const d = fixture().data; change(d); return d; };
   assert.throws(() => core.validate(withDof((d) => {
@@ -837,9 +949,9 @@ test("imported multi-axis and translation dof assets restore panel state and rou
     rotation: { x: LIMITED(-30, 45), y: FREE, z: { state: "LOCKED" } },
     translation,
   };
-  f.data.ik.asset.chains[0].solver.variable_scales = [1, 1, 1, 1, 1, 1, 1];
+  f.data.ik.asset.chains[0].solver.variable_scales = [1, 1, 1, 1, 1, 1, 1, 1, 1];
   assert.equal(core.validate(f.data), f.data);
-  assert.match(core.ikPreviewRejectReason(f.data.ik.asset), /translation DOF/);
+  assert.match(core.ikPreviewRejectReason(f.data.ik.asset), /translation FREE/);
   const h = host(f.groups, { ik: f.ik });
   h.api.hydrate(f.data, "bbmodel");
   assert.deepEqual(h.errors, []);
@@ -854,6 +966,15 @@ test("imported multi-axis and translation dof assets restore panel state and rou
   const marker = row.querySelectorAll("div").find((n) => n.dataset.unsupported === "translation");
   assert.ok(marker);
   assert.equal(marker.children[1].textContent, "未支持");
+  const limitedX = translationFields(row, "X"), freeY = translationFields(row, "Y");
+  assert.equal(limitedX.select.value, "LIMITED");
+  assert.equal(freeY.select.value, "FREE");
+  assert.deepEqual(Object.keys(freeY.select.data.props.options), ["FREE", "LIMITED", "LOCKED"]);
+  assert.deepEqual(Object.keys(limitedX.select.data.props.options), ["LIMITED", "LOCKED"]);
+  assert.match(limitedX.minTitle, /px/);
+  assert.equal(limitedX.minInput.disabled, false);
+  assert.equal(freeY.minInput.disabled, true);
+  assert.equal(translationFields(row, "Z").select.value, "LOCKED");
   setValue(axisFields(row, "X").minInput, "-15");
   root.querySelector("form").onsubmit({ preventDefault() {} });
   const captured = copy(h.api.capture());
@@ -870,7 +991,7 @@ test("imported multi-axis and translation dof assets restore panel state and rou
   assert.deepEqual(copy(fresh.api.capture()), captured);
 });
 
-test("preview accepts spherical and single FREE DOF but rejects translation and FIXED", () => {
+test("preview accepts LIMITED/LOCKED translation and spherical DOF but rejects FREE translation and FIXED", () => {
   const f = fixture(), sphere = copy(f.ik.asset), link = sphere.chains[0].links[0];
   delete link.min; delete link.max; delete link.axis; delete link.reference_direction;
   link.type = "FREE_ROTATION";
@@ -885,7 +1006,12 @@ test("preview accepts spherical and single FREE DOF but rejects translation and 
     rotation: { x: LIMITED(-30, 45), y: LOCKED, z: LOCKED },
     translation: { x: LOCKED, y: LOCKED, z: LOCKED },
   };
-  assert.match(core.ikPreviewRejectReason(translated), /translation DOF/);
+  // LOCKED translation costs no variable, so a rotating joint stays previewable.
+  assert.equal(core.ikPreviewRejectReason(translated), null);
+  translated.chains[0].links[0].dof.translation.y = LIMITED(-16, 16);
+  assert.equal(core.ikPreviewRejectReason(translated), null);
+  translated.chains[0].links[0].dof.translation.y = FREE;
+  assert.match(core.ikPreviewRejectReason(translated), /translation FREE/);
   const fixed = copy(f.ik.asset);
   fixed.chains[0].links[0].dof = { rotation: { x: LOCKED, y: LOCKED, z: LOCKED } };
   delete fixed.chains[0].links[0].min; delete fixed.chains[0].links[0].max;
