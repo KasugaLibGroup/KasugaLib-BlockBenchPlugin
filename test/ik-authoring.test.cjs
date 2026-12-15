@@ -692,3 +692,210 @@ test("an IK target exists without a chain, exports, and can be attached later", 
   // Explicit deletion of the unreferenced one returns the original asset.
   assert.deepEqual(core.removeIkTarget(core.appendIkTarget(f.ik, goal), "arm_goal_2").asset.targets.map((t) => t.id), ["arm_goal"]);
 });
+
+const setValue = (node, value) => { node.value = String(value); node.oninput(); };
+function axisFields(row, axis) {
+  const fields = row.querySelectorAll("div").filter((node) => (node.className || "").includes("kasuga-field"));
+  const state = fields.find((node) => node.querySelectorAll("label").some((label) => label.textContent === "旋转 " + axis));
+  const limit = (kind) => fields.find((node) => node.querySelectorAll("label").some((label) =>
+    label.textContent === kind && (label.title || "").startsWith("旋转 " + axis + " ")));
+  return {
+    select: state.querySelectorAll(".bb-select")[0],
+    minField: limit("min"), maxField: limit("max"),
+    minInput: limit("min").querySelectorAll("input")[0],
+    maxInput: limit("max").querySelectorAll("input")[0],
+  };
+}
+function presetControl(row) {
+  return row.querySelectorAll("label").find((label) => label.textContent === "预设")
+    .parentNode.querySelectorAll(".bb-select")[0];
+}
+function setDof(data, index, dof, type = "HINGE") {
+  const joint = data.ik.asset.chains[0].links[index];
+  delete joint.min; delete joint.max;
+  joint.type = type;
+  joint.dof = dof;
+  if (type !== "HINGE") { delete joint.axis; delete joint.reference_direction; }
+  return joint;
+}
+const LOCKED = { state: "LOCKED" }, FREE = { state: "FREE" };
+const LIMITED = (min, max) => ({ state: "LIMITED", min, max });
+const singleDof = (axis) => ({ rotation: {
+  x: axis === "x" ? LIMITED(-30, 60) : LOCKED,
+  y: axis === "y" ? LIMITED(-30, 60) : LOCKED,
+  z: axis === "z" ? LIMITED(-30, 60) : LOCKED,
+} });
+
+test("joint preset expands HINGE into one LIMITED axis and two LOCKED axes", () => {
+  const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
+  assert.equal(h.api.renderLibIk(root), true);
+  const row = root.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  const preset = presetControl(row);
+  assert.equal(preset.value, "hinge");
+  const legacyAxis = axisFields(row, "Y");
+  assert.equal(legacyAxis.select.value, "LIMITED");
+  setValue(legacyAxis.minInput, "-30");
+  setValue(legacyAxis.maxInput, "60");
+  assert.equal("dof" in f.ik.asset.chains[0].links[0], false);
+  preset.value = "hinge"; preset.oninput();
+  root.querySelector("form").onsubmit({ preventDefault() {} });
+  const link = h.api.capture().ik.asset.chains[0].links[0];
+  assert.equal(link.type, "HINGE");
+  assert.equal("min" in link, false); assert.equal("max" in link, false);
+  assert.deepEqual(copy(link.dof.rotation), {
+    x: { state: "LOCKED" }, y: { state: "LIMITED", min: -30, max: 60 }, z: { state: "LOCKED" },
+  });
+  assert.deepEqual(copy(link.axis), [0, 1, 0]);
+  assert.deepEqual(copy(h.api.capture().ik.asset.chains[0].solver.variable_scales), [1, 1, 1, 1, 1, 1]);
+  const root2 = new Node("section"); h.api.renderLibIk(root2);
+  const row2 = root2.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  assert.equal(presetControl(row2).value, "hinge");
+  assert.equal(axisFields(row2, "Y").minInput.disabled, false);
+  assert.equal(axisFields(row2, "Y").maxInput.disabled, false);
+  assert.equal(axisFields(row2, "X").minInput.disabled, true);
+  assert.equal(axisFields(row2, "Z").minInput.disabled, true);
+});
+
+test("manual axis edit flips the preset to custom and supports FREE/FIXED presets", () => {
+  const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
+  h.api.renderLibIk(root);
+  const row = root.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  const x = axisFields(row, "X");
+  x.select.value = "FREE"; x.select.oninput();
+  root.querySelector("form").onsubmit({ preventDefault() {} });
+  let captured = h.api.capture().ik, link = captured.asset.chains[0].links[0];
+  assert.equal(link.type, "FREE_ROTATION");
+  assert.equal("axis" in link, false); assert.equal("reference_direction" in link, false);
+  assert.deepEqual(copy(link.dof.rotation), {
+    x: { state: "FREE" }, y: { state: "LIMITED", min: -180, max: 180 }, z: { state: "LOCKED" },
+  });
+  assert.equal(core.ikJointPreset(link), "custom");
+  assert.deepEqual(copy(captured.asset.chains[0].solver.variable_scales), [1, 1, 1, 1, 1, 1, 1]);
+  const root2 = new Node("section"); h.api.renderLibIk(root2);
+  const row2 = root2.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  assert.equal(presetControl(row2).value, "custom");
+  assert.equal(axisFields(row2, "X").select.value, "FREE");
+  assert.equal(axisFields(row2, "Y").select.value, "LIMITED");
+  assert.equal(axisFields(row2, "Z").select.value, "LOCKED");
+  assert.equal(row2.querySelectorAll("div").some((n) => n.dataset.coordinateLabel?.startsWith("axis")), false);
+  presetControl(row2).value = "free"; presetControl(row2).oninput();
+  root2.querySelector("form").onsubmit({ preventDefault() {} });
+  captured = h.api.capture().ik; link = captured.asset.chains[0].links[0];
+  assert.equal(link.type, "FREE_ROTATION");
+  assert.deepEqual(copy(link.dof.rotation), { x: { state: "FREE" }, y: { state: "FREE" }, z: { state: "FREE" } });
+  assert.equal(core.ikJointPreset(link), "free");
+  assert.deepEqual(copy(captured.asset.chains[0].solver.variable_scales), [1, 1, 1, 1, 1, 1, 1, 1]);
+  const root3 = new Node("section"); h.api.renderLibIk(root3);
+  const row3 = root3.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  presetControl(row3).value = "fixed"; presetControl(row3).oninput();
+  root3.querySelector("form").onsubmit({ preventDefault() {} });
+  captured = h.api.capture().ik; link = captured.asset.chains[0].links[0];
+  assert.equal(link.type, "FIXED");
+  assert.deepEqual(copy(link.dof.rotation), { x: { state: "LOCKED" }, y: { state: "LOCKED" }, z: { state: "LOCKED" } });
+  assert.equal(core.ikJointPreset(link), "fixed");
+  assert.deepEqual(copy(captured.asset.chains[0].solver.variable_scales), [1, 1, 1, 1, 1]);
+  assert.match(core.ikPreviewRejectReason(captured.asset), /FIXED/);
+  const root4 = new Node("section"); h.api.renderLibIk(root4);
+  const row4 = root4.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  assert.ok(row4.querySelectorAll("div").some((n) => n.dataset.warning === "ik-fixed"));
+});
+
+test("dof validation rejects scalar coexistence, axis mismatch, bad reference and FREE/LOCKED bounds", () => {
+  const withDof = (change) => { const d = fixture().data; change(d); return d; };
+  assert.throws(() => core.validate(withDof((d) => {
+    setDof(d, 0, singleDof("y")); d.ik.asset.chains[0].links[0].min = -30;
+  })), /dof.*min\/max|不能同时出现/);
+  assert.throws(() => core.validate(withDof((d) => setDof(d, 0, singleDof("x")))), /\.axis:.*does not match.*axis/);
+  assert.throws(() => core.validate(withDof((d) => {
+    setDof(d, 0, singleDof("y")); d.ik.asset.chains[0].links[0].axis = [0.6, 0, 0.8];
+  })), /\.axis:.*signed joint-frame X\/Y\/Z axis/);
+  assert.throws(() => core.validate(withDof((d) => {
+    setDof(d, 0, singleDof("y")); d.ik.asset.chains[0].links[0].reference_direction = [0, 1, 0];
+  })), /reference_direction:.*orthogonal to axis/);
+  assert.throws(() => core.validate(withDof((d) => {
+    setDof(d, 0, singleDof("y")); d.ik.asset.chains[0].links[0].reference_direction = [2, 0, 0];
+  })), /reference_direction:.*normalized/);
+  for (const state of ["FREE", "LOCKED"]) {
+    assert.throws(() => core.validate(withDof((d) => {
+      setDof(d, 0, { rotation: { x: LOCKED, y: { state, min: 0, max: 0 }, z: LOCKED } });
+    })), new RegExp(state + " must omit min/max"));
+  }
+  assert.throws(() => core.validate(withDof((d) => {
+    setDof(d, 0, { rotation: { x: LOCKED, y: LIMITED(10, 60), z: LOCKED } });
+  })), /LIMITED bounds must contain zero/);
+  assert.throws(() => core.validate(withDof((d) => {
+    setDof(d, 0, { rotation: { x: LOCKED, y: LIMITED(-181, 60), z: LOCKED } });
+  })), /within \[-180, 180\]/);
+});
+
+test("imported multi-axis and translation dof assets restore panel state and roundtrip intact", () => {
+  const f = fixture(), translation = { x: LIMITED(-32, 16), y: FREE, z: { state: "LOCKED" } };
+  const link = f.data.ik.asset.chains[0].links[0];
+  delete link.min; delete link.max; delete link.axis; delete link.reference_direction;
+  link.type = "FREE_ROTATION";
+  link.dof = {
+    rotation: { x: LIMITED(-30, 45), y: FREE, z: { state: "LOCKED" } },
+    translation,
+  };
+  f.data.ik.asset.chains[0].solver.variable_scales = [1, 1, 1, 1, 1, 1, 1];
+  assert.equal(core.validate(f.data), f.data);
+  assert.match(core.ikPreviewRejectReason(f.data.ik.asset), /translation DOF/);
+  const h = host(f.groups, { ik: f.ik });
+  h.api.hydrate(f.data, "bbmodel");
+  assert.deepEqual(h.errors, []);
+  const root = new Node("section"); h.api.renderLibIk(root);
+  const row = root.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  assert.equal(presetControl(row).value, "custom");
+  assert.equal(axisFields(row, "X").select.value, "LIMITED");
+  assert.equal(axisFields(row, "Y").select.value, "FREE");
+  assert.equal(axisFields(row, "Z").select.value, "LOCKED");
+  assert.equal(axisFields(row, "X").minInput.disabled, false);
+  assert.equal(axisFields(row, "Y").minInput.disabled, true);
+  const marker = row.querySelectorAll("div").find((n) => n.dataset.unsupported === "translation");
+  assert.ok(marker);
+  assert.equal(marker.children[1].textContent, "未支持");
+  setValue(axisFields(row, "X").minInput, "-15");
+  root.querySelector("form").onsubmit({ preventDefault() {} });
+  const captured = copy(h.api.capture());
+  const capturedLink = captured.ik.asset.chains[0].links[0];
+  assert.deepEqual(capturedLink.dof.translation, translation);
+  assert.deepEqual(capturedLink.dof.rotation.x, { state: "LIMITED", min: -15, max: 45 });
+  const model = { elements: [] };
+  h.api.exportModel("bbmodel", { model });
+  assert.deepEqual(copy(model.kasuga_lib.ik.asset.chains[0].links[0].dof.translation), translation);
+  assert.deepEqual(copy(model.unhandled_root_fields.kasuga_lib.ik.asset.chains[0].links[0].dof.translation), translation);
+  const fresh = host(f.groups.map((g) => ({ ...g, kasuga_bone: {} })));
+  fresh.api.hydrate(core.readExtension(model, "bbmodel"), "bbmodel");
+  assert.deepEqual(fresh.errors, []);
+  assert.deepEqual(copy(fresh.api.capture()), captured);
+});
+
+test("preview rejection names multi-axis spherical, translation and FIXED before solving", () => {
+  const f = fixture(), sphere = copy(f.ik.asset), link = sphere.chains[0].links[0];
+  delete link.min; delete link.max; delete link.axis; delete link.reference_direction;
+  link.type = "FREE_ROTATION";
+  link.dof = { rotation: { x: FREE, y: LIMITED(-30, 45), z: { state: "LOCKED" } } };
+  sphere.chains[0].solver.variable_scales = [1, 1, 1, 1, 1, 1, 1];
+  assert.match(core.ikPreviewRejectReason(sphere), /SPHERICAL.*P2|多轴球关节/);
+  const translated = copy(sphere);
+  translated.chains[0].links[0].dof = {
+    rotation: { x: LIMITED(-30, 45), y: LOCKED, z: LOCKED },
+    translation: { x: LOCKED, y: LOCKED, z: LOCKED },
+  };
+  assert.match(core.ikPreviewRejectReason(translated), /translation DOF/);
+  const fixed = copy(f.ik.asset);
+  fixed.chains[0].links[0].dof = { rotation: { x: LOCKED, y: LOCKED, z: LOCKED } };
+  delete fixed.chains[0].links[0].min; delete fixed.chains[0].links[0].max;
+  fixed.chains[0].solver.variable_scales = [1, 1, 1, 1, 1];
+  assert.match(core.ikPreviewRejectReason(fixed), /FIXED/);
+  const single = copy(f.ik.asset), singleLink = single.chains[0].links[0];
+  singleLink.dof = { rotation: { x: LOCKED, y: LIMITED(-30, 60), z: LOCKED } };
+  delete singleLink.min; delete singleLink.max;
+  assert.equal(core.ikPreviewRejectReason(single), null);
+  const chain = copy(single.chains[0]);
+  chain.links[0].axis = [0, -1, 0];
+  const mapped = core.ikPreviewChain(chain).links[0];
+  assert.deepEqual(copy(mapped.axis), [0, 1, 0]);
+  assert.equal(mapped.min, -30); assert.equal(mapped.max, 60);
+  assert.equal("dof" in mapped, false);
+});

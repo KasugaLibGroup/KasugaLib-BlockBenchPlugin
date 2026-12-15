@@ -266,6 +266,227 @@
   // Chain length is authored data: the game side accepts up to 32 hinges
   // (DlsSolverProvider.MAX_HINGES) and needs one variable scale per hinge.
   const IK_MAX_HINGES = 32;
+  const IK_DOF_AXES = ["x", "y", "z"];
+  const IK_SUPPORTED_TYPES = ["HINGE", "FIXED", "FREE_ROTATION"];
+  function ikFrameAxisIndex(axis) {
+    if (!Array.isArray(axis) || axis.length !== 3) return -1;
+    for (let index = 0; index < 3; index++) {
+      const sign = axis[index] > 0 ? 1 : axis[index] < 0 ? -1 : 0;
+      if (!sign) continue;
+      let matches = true;
+      for (let other = 0; other < 3; other++)
+        if (Math.abs(axis[other] - (other === index ? sign : 0)) > 1e-4) { matches = false; break; }
+      if (matches) return index;
+    }
+    return -1;
+  }
+  function ikDisplayAxisIndex(joint) {
+    const index = ikFrameAxisIndex(joint.axis);
+    if (index >= 0) return index;
+    if (Array.isArray(joint.axis) && joint.axis.length === 3) {
+      let best = 0;
+      for (let i = 1; i < 3; i++) if (Math.abs(joint.axis[i]) > Math.abs(joint.axis[best])) best = i;
+      return best;
+    }
+    return 0;
+  }
+  function ikJointDofStates(joint) {
+    if (joint.dof?.rotation)
+      return IK_DOF_AXES.map(key => joint.dof.rotation[key]?.state ?? "LOCKED");
+    if (joint.dof) return ["LOCKED", "LOCKED", "LOCKED"];
+    if (joint.type === "FIXED") return ["LOCKED", "LOCKED", "LOCKED"];
+    if (joint.type === "FREE_ROTATION") return ["FREE", "FREE", "FREE"];
+    const index = ikDisplayAxisIndex(joint);
+    return IK_DOF_AXES.map((_, i) => i === index ? "LIMITED" : "LOCKED");
+  }
+  function ikRotationDofCount(joint) {
+    if (joint.dof != null) {
+      const rotation = joint.dof.rotation;
+      if (!rotation) return 0;
+      return IK_DOF_AXES.reduce((count, key) =>
+        count + (rotation[key]?.state && rotation[key].state !== "LOCKED" ? 1 : 0), 0);
+    }
+    if (joint.type === "FIXED") return 0;
+    if (joint.type === "FREE_ROTATION") return 3;
+    return 1;
+  }
+  function ikJointPreset(joint) {
+    if (!joint.dof) {
+      if (joint.type === "FIXED") return "fixed";
+      if (joint.type === "FREE_ROTATION") return "free";
+      return "hinge";
+    }
+    if (!joint.dof.rotation) return "fixed";
+    const states = IK_DOF_AXES.map(key => joint.dof.rotation[key]?.state ?? "LOCKED");
+    if (states.every(state => state === "LOCKED")) return "fixed";
+    if (states.every(state => state === "FREE") && joint.type === "FREE_ROTATION") return "free";
+    if (joint.type === "HINGE") {
+      const index = ikFrameAxisIndex(joint.axis), active = [];
+      states.forEach((state, i) => { if (state !== "LOCKED") active.push({ state, i }); });
+      if (active.length === 1 && active[0].state === "LIMITED" && active[0].i === index) return "hinge";
+    }
+    return "custom";
+  }
+  function ikNormalizeLimited(min, max, rotation = true) {
+    const clamp = (value, low, high) =>
+      Math.min(high, Math.max(low, Number.isFinite(value) ? value : 0));
+    let lower = clamp(min, rotation ? -180 : -1e9, 0),
+      upper = clamp(max, 0, rotation ? 180 : 1e9);
+    if (lower >= upper) { lower = rotation ? -180 : -1; upper = rotation ? 180 : 1; }
+    return { state: "LIMITED", min: lower, max: upper };
+  }
+  function ikEnsureRotationDof(joint) {
+    if (joint.dof?.rotation) return joint.dof.rotation;
+    const states = ikJointDofStates(joint), rotation = {};
+    IK_DOF_AXES.forEach((key, i) => {
+      if (states[i] === "LIMITED")
+        rotation[key] = ikNormalizeLimited(joint.dof ? undefined : joint.min, joint.dof ? undefined : joint.max, true);
+      else rotation[key] = { state: states[i] };
+    });
+    if (joint.dof) joint.dof.rotation = rotation;
+    else joint.dof = { rotation };
+    delete joint.min; delete joint.max;
+    return rotation;
+  }
+  function ikFindLimited(rotation) {
+    if (!rotation) return undefined;
+    for (const key of IK_DOF_AXES) {
+      const axis = rotation[key];
+      if (axis?.state === "LIMITED") return { ...axis };
+    }
+    return undefined;
+  }
+  function ikSetJointPreset(joint, preset) {
+    if (preset === "custom") { ikEnsureRotationDof(joint); return; }
+    const previous = joint.dof?.rotation;
+    if (preset === "hinge") {
+      let index = ikFrameAxisIndex(joint.axis);
+      if (index < 0) {
+        joint.axis = [0, 0, 1];
+        index = 2;
+      }
+      if (!Array.isArray(joint.reference_direction))
+        joint.reference_direction = index === 0 ? [0, 1, 0] : [1, 0, 0];
+      joint.type = "HINGE";
+      if (joint.reference === undefined) joint.reference = "BIND";
+      const existing = ikFindLimited(previous) ||
+        ikNormalizeLimited(joint.min ?? -180, joint.max ?? 180, true);
+      const limit = ikNormalizeLimited(existing.min, existing.max, true);
+      const rotation = {};
+      IK_DOF_AXES.forEach((key, i) => {
+        rotation[key] = i === index ? limit : { state: "LOCKED" };
+      });
+      if (joint.dof) joint.dof.rotation = rotation;
+      else joint.dof = { rotation };
+    } else {
+      joint.type = preset === "fixed" ? "FIXED" : "FREE_ROTATION";
+      delete joint.axis; delete joint.reference_direction;
+      const state = preset === "fixed" ? "LOCKED" : "FREE";
+      const rotation = {};
+      IK_DOF_AXES.forEach(key => { rotation[key] = { state }; });
+      if (joint.dof) joint.dof.rotation = rotation;
+      else joint.dof = { rotation };
+    }
+    delete joint.min; delete joint.max;
+  }
+  function ikSetJointAxis(joint, axis) {
+    const previousIndex = ikFrameAxisIndex(joint.axis), nextIndex = ikFrameAxisIndex(axis);
+    joint.axis = axis.slice();
+    const rotation = joint.dof?.rotation;
+    if (!rotation || nextIndex < 0 || previousIndex === nextIndex) return;
+    const active = IK_DOF_AXES
+      .map((key, i) => ({ axis: rotation[key], i }))
+      .filter(entry => entry.axis?.state && entry.axis.state !== "LOCKED");
+    if (active.length !== 1) return;
+    const from = IK_DOF_AXES[active[0].i], to = IK_DOF_AXES[nextIndex];
+    if (from === to) return;
+    rotation[to] = rotation[from];
+    rotation[from] = { state: "LOCKED" };
+  }
+  function ikSetAxisState(joint, key, state) {
+    const rotation = ikEnsureRotationDof(joint), axis = rotation[key] || { state: "LOCKED" };
+    if (state === "LIMITED")
+      rotation[key] = {
+        state: "LIMITED",
+        min: Number.isFinite(axis.min) ? axis.min : -180,
+        max: Number.isFinite(axis.max) ? axis.max : 180,
+      };
+    else rotation[key] = { state };
+    if (joint.type === "HINGE") {
+      const states = IK_DOF_AXES.map(k => rotation[k].state),
+        active = states.map((value, i) => ({ value, i })).filter(entry => entry.value !== "LOCKED"),
+        frameAxis = ikFrameAxisIndex(joint.axis);
+      if (active.length > 1 || (active.length === 1 && active[0].i !== frameAxis)) {
+        joint.type = "FREE_ROTATION";
+        delete joint.axis; delete joint.reference_direction;
+      }
+    }
+  }
+  function ikSetAxisLimit(joint, key, field, value) {
+    if (joint.dof?.rotation) {
+      const axis = joint.dof.rotation[key];
+      if (axis?.state === "LIMITED") axis[field] = value;
+      return;
+    }
+    if (joint.type === "HINGE" && IK_DOF_AXES.indexOf(key) === ikDisplayAxisIndex(joint))
+      joint[field] = value;
+  }
+  function ikResizeVariableScales(chain, previousCounts) {
+    if (!Array.isArray(chain.solver?.variable_scales)) return;
+    const old = previousCounts || chain.links.map(joint => ikRotationDofCount(joint)),
+      oldScales = chain.solver.variable_scales, next = [];
+    let offset = 0;
+    chain.links.forEach((joint, index) => {
+      const before = old[index] ?? ikRotationDofCount(joint),
+        after = ikRotationDofCount(joint),
+        segment = oldScales.slice(offset, offset + before);
+      while (segment.length < after) segment.push(1);
+      next.push(...segment.slice(0, after));
+      offset += before;
+    });
+    chain.solver.variable_scales = next;
+  }
+  function ikPreviewRejectReason(asset) {
+    for (const chain of asset.chains) for (const [index, joint] of chain.links.entries()) {
+      const path = `ik.asset.chains.${chain.id}.links[${index}] (${joint.role})`;
+      if (!joint.dof) {
+        if (joint.type === "HINGE") continue;
+        if (joint.type === "FIXED") return `${path}: 三轴旋转均 LOCKED（FIXED），不参与求解`;
+        return `${path}: 多轴球关节（${joint.type}）尚未支持预览，P2 前只解单轴 HINGE`;
+      }
+      if (joint.dof.translation) return `${path}: translation DOF 尚未支持预览`;
+      const rotation = joint.dof.rotation;
+      const active = rotation
+        ? IK_DOF_AXES.map(key => ({ key, axis: rotation[key] })).filter(entry => entry.axis?.state !== "LOCKED")
+        : [];
+      if (!active.length) return `${path}: 三轴旋转均 LOCKED（FIXED），不参与求解`;
+      if (active.length > 1) return `${path}: 多轴球关节（SPHERICAL）尚未支持预览，P2 前只解单轴 HINGE`;
+      if (active[0].axis.state !== "LIMITED")
+        return `${path}: 单轴 ${active[0].axis.state} 旋转尚未支持预览`;
+    }
+    return null;
+  }
+  function ikPreviewChain(chain) {
+    if (!chain.links.some(joint => joint.dof)) return chain;
+    const next = clone(chain);
+    for (const joint of next.links) {
+      if (!joint.dof) continue;
+      const rotation = joint.dof.rotation;
+      if (rotation) {
+        const index = IK_DOF_AXES.findIndex(key => rotation[key]?.state !== "LOCKED");
+        if (index >= 0) {
+          const axis = rotation[IK_DOF_AXES[index]], vector = [0, 0, 0];
+          vector[index] = 1;
+          joint.axis = vector;
+          joint.min = axis.min; joint.max = axis.max;
+          if (joint.type !== "HINGE")
+            joint.reference_direction = index === 0 ? [0, 1, 0] : [1, 0, 0];
+        }
+      }
+      delete joint.dof;
+    }
+    return next;
+  }
   function hingeLink(role) {
     return { role, type: "HINGE", reference: "BIND", frame_orientation: [0, 0, 0, 1],
       axis: [0, 0, 1], reference_direction: [1, 0, 0], min: -180, max: 180 };
@@ -473,6 +694,39 @@
       if (!seen.has(role)) throw Error(`ik.role_bindings.${role}: missing exported Group / UUID`);
     return Object.fromEntries(entries);
   }
+  function ikValidateDofAxis(axis, path, rotation) {
+    objectFields(axis, ["state", "min", "max"], path);
+    if (!["FREE", "LIMITED", "LOCKED"].includes(axis.state))
+      throw Error(`${path}.state: FREE / LIMITED / LOCKED required`);
+    if (axis.state !== "LIMITED") {
+      if (Object.prototype.hasOwnProperty.call(axis, "min") || Object.prototype.hasOwnProperty.call(axis, "max"))
+        throw Error(`${path}: ${axis.state} must omit min/max; only LIMITED permits min/max`);
+      return;
+    }
+    if (!Object.prototype.hasOwnProperty.call(axis, "min")) throw Error(`${path}.min: required for LIMITED`);
+    if (!Object.prototype.hasOwnProperty.call(axis, "max")) throw Error(`${path}.max: required for LIMITED`);
+    finite(axis.min, `${path}.min`); finite(axis.max, `${path}.max`);
+    if (axis.min > 0 || axis.max < 0)
+      throw Error(`${path}: LIMITED bounds must contain zero and satisfy min <= 0 <= max`);
+    if (axis.min >= axis.max) throw Error(`${path}: LIMITED bounds must satisfy min < max`);
+    if (rotation && (axis.min < -180 || axis.max > 180))
+      throw Error(`${path}: rotation DOF bounds must be within [-180, 180]`);
+  }
+  function ikValidateDofAxes(axes, path, rotation) {
+    objectFields(axes, IK_DOF_AXES, path);
+    for (const key of IK_DOF_AXES) {
+      if (!Object.prototype.hasOwnProperty.call(axes, key))
+        throw Error(`${path}.${key}: all x, y, z axes are required`);
+      ikValidateDofAxis(axes[key], `${path}.${key}`, rotation);
+    }
+  }
+  function ikValidateDof(dof, path) {
+    objectFields(dof, ["rotation", "translation"], path);
+    if (dof.rotation === undefined && dof.translation === undefined)
+      throw Error(`${path}: dof requires rotation or translation`);
+    if (dof.rotation !== undefined) ikValidateDofAxes(dof.rotation, `${path}.rotation`, true);
+    if (dof.translation !== undefined) ikValidateDofAxes(dof.translation, `${path}.translation`, false);
+  }
   function validateIk(ik, bones) {
     objectFields(ik, ["asset", "role_bindings"], "ik");
     const a = ik.asset, p = "ik.asset";
@@ -538,18 +792,67 @@
       if (collected.length !== c.links.length) throw Error(`${path}.links: chain must be contiguous base to tip`);
       for (const [i, joint] of c.links.entries()) {
         const field = `${path}.links[${i}] (${joint?.role || "?"})`;
-        objectFields(joint, ["role", "type", "reference", "frame_orientation", "axis", "reference_direction", "min", "max"], field);
+        objectFields(joint, ["role", "type", "reference", "frame_orientation", "axis", "reference_direction", "min", "max", "dof"], field);
         const bone = roleBone(joint.role, `${field}.role`);
         if (bone.id !== collected[i].id) throw Error(`${field}.role: chain must follow contiguous base to tip order`);
         if (driven.has(joint.role)) throw Error(`${field}.role: driven role shared across chains`);
         driven.add(joint.role);
-        if (joint.type !== "HINGE") throw Error(`${field}.type: only HINGE supported`);
-        if (joint.reference !== "BIND") throw Error(`${field}.reference: only BIND supported`);
-        unitVector(joint.frame_orientation, `${field}.frame_orientation`, 4);
-        unitVector(joint.axis, `${field}.axis`); unitVector(joint.reference_direction, `${field}.reference_direction`);
-        if (Math.abs(dot(joint.axis, joint.reference_direction)) > 1e-5) throw Error(`${field}.reference_direction: must be orthogonal to axis`);
-        finite(joint.min, `${field}.min`); finite(joint.max, `${field}.max`);
-        if (joint.min > joint.max) throw Error(`${field}.min/max: min must be <= max`);
+        if (!IK_SUPPORTED_TYPES.includes(joint.type))
+          throw Error(`${field}.type: only HINGE, FIXED, FREE_ROTATION are supported`);
+        const hasDof = joint.dof !== undefined && joint.dof !== null;
+        if (hasDof) {
+          if (Object.prototype.hasOwnProperty.call(joint, "min") || Object.prototype.hasOwnProperty.call(joint, "max"))
+            throw Error(`${field}.min/max: dof and scalar min/max cannot coexist (dof 与标量 min/max 不能同时出现)`);
+          if (joint.reference !== undefined && joint.reference !== "BIND")
+            throw Error(`${field}.reference: dof limits are relative to BIND; INPUT is not supported`);
+          ikValidateDof(joint.dof, `${field}.dof`);
+          unitVector(joint.frame_orientation, `${field}.frame_orientation`, 4);
+          if (joint.type === "HINGE") {
+            if (joint.axis === undefined)
+              throw Error(`${field}.axis: dof requires a signed joint-frame X/Y/Z axis (axis 不匹配)`);
+            unitVector(joint.axis, `${field}.axis`);
+            const frameAxis = ikFrameAxisIndex(joint.axis);
+            if (frameAxis < 0)
+              throw Error(`${field}.axis: dof requires a signed joint-frame X/Y/Z axis (axis 不匹配)`);
+            if (joint.reference_direction === undefined)
+              throw Error(`${field}.reference_direction: dof requires a unit reference direction orthogonal to axis`);
+            unitVector(joint.reference_direction, `${field}.reference_direction`);
+            if (Math.abs(dot(joint.axis, joint.reference_direction)) > 1e-4)
+              throw Error(`${field}.reference_direction: must be unit and orthogonal to axis`);
+            const rotation = joint.dof.rotation;
+            let active = 0;
+            if (rotation) for (let index = 0; index < 3; index++) {
+              const state = rotation[IK_DOF_AXES[index]].state;
+              if (state !== "LOCKED") {
+                active++;
+                if (index !== frameAxis)
+                  throw Error(`${field}.axis: axis does not match the unlocked rotation DOF axis (axis 不匹配)`);
+              }
+            }
+            if (active > 1)
+              throw Error(`${field}.dof.rotation: HINGE dof requires a single unlocked rotation axis`);
+          } else {
+            for (const key of ["axis", "reference_direction"])
+              if (Object.prototype.hasOwnProperty.call(joint, key))
+                throw Error(`${field}.${key}: explicit dof uses joint-frame axes; preset axis fields require HINGE`);
+          }
+        } else if (joint.type === "HINGE") {
+          if (joint.reference !== "BIND") throw Error(`${field}.reference: only BIND supported`);
+          unitVector(joint.frame_orientation, `${field}.frame_orientation`, 4);
+          unitVector(joint.axis, `${field}.axis`); unitVector(joint.reference_direction, `${field}.reference_direction`);
+          if (Math.abs(dot(joint.axis, joint.reference_direction)) > 1e-5) throw Error(`${field}.reference_direction: must be orthogonal to axis`);
+          finite(joint.min, `${field}.min`); finite(joint.max, `${field}.max`);
+          if (joint.min > joint.max) throw Error(`${field}.min/max: min must be <= max`);
+        } else {
+          unitVector(joint.frame_orientation, `${field}.frame_orientation`, 4);
+          if (Object.prototype.hasOwnProperty.call(joint, "min") || Object.prototype.hasOwnProperty.call(joint, "max"))
+            throw Error(`${field}.min/max: scalar limits require legacy HINGE without dof`);
+          if (joint.reference !== undefined && !["BIND", "INPUT"].includes(joint.reference))
+            throw Error(`${field}.reference: BIND / INPUT required`);
+          if (Object.prototype.hasOwnProperty.call(joint, "axis")) unitVector(joint.axis, `${field}.axis`);
+          if (Object.prototype.hasOwnProperty.call(joint, "reference_direction"))
+            unitVector(joint.reference_direction, `${field}.reference_direction`);
+        }
       }
       if (!targets.has(c.target_id)) throw Error(`${path}.target_id: missing target ${c.target_id}`);
       const goalRole = targets.get(c.target_id).source_role;
@@ -566,7 +869,9 @@
         finite(s[key], `${sp}.${key}`, 1, 2147483647);
         if (!Number.isInteger(s[key])) throw Error(`${sp}.${key}: integer required`);
       }
-      if (!Array.isArray(s.variable_scales) || s.variable_scales.length !== c.links.length) throw Error(`${sp}.variable_scales: one scale per HINGE required`);
+      const rotationCount = c.links.reduce((sum, joint) => sum + ikRotationDofCount(joint), 0);
+      if (!Array.isArray(s.variable_scales) || s.variable_scales.length !== rotationCount)
+        throw Error(`${sp}.variable_scales: one scale per active rotation DOF required (${rotationCount})`);
       s.variable_scales.forEach((v, i) => finite(v, `${sp}.variable_scales[${i}]`, Number.MIN_VALUE, 1e30));
       if (!["current", "bind", "previous"].includes(s.seed_strategy)) throw Error(`${sp}.seed_strategy: current / bind / previous required`);
     }
@@ -1189,6 +1494,8 @@
     createIkAsset, appendIkChain, removeIkChain, appendIkChainLink, removeIkChainLink,
     appendIkTarget, removeIkTarget, ikContextMenu, ikAddMenuItems, IK_MAX_HINGES,
     collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
+    ikFrameAxisIndex, ikJointDofStates, ikJointPreset, ikRotationDofCount,
+    ikPreviewRejectReason, ikPreviewChain,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
     IK_PIXELS_PER_BLOCK, projectHingeAngle, hingeLocalRotation, extractHingeAngle, createDlsRuntime,
   };
@@ -2140,6 +2447,11 @@
             const input = node.querySelector("input");
             input.id = input.name = node.dataset.inputId;
             input.setAttribute("aria-label", node.dataset.inputLabel);
+            const disabled = node.disabled === true || node.disabled === "" ||
+              node.hasAttribute?.("disabled");
+            input.disabled = !!disabled;
+            if (disabled) node.classList?.add("is-disabled");
+            else node.classList?.remove("is-disabled");
           });
         },
         selectRole(role) {
@@ -2337,15 +2649,19 @@
             },
             label,
           );
-        const numeric = (label, value, fn, step = 1) => {
+        const numeric = (label, value, fn, step = 1, disabled = false) => {
           const id = "kasuga-ik-native-" + ++ikInputSerial;
           return h("numeric-input", {
             props: { value, min: -Infinity, max: Infinity, step },
-            attrs: { "data-input-id": id, "data-input-label": label },
+            attrs: {
+              "data-input-id": id,
+              "data-input-label": label,
+              ...(disabled ? { disabled: true, "aria-disabled": "true" } : {}),
+            },
             on: { input: change(fn) },
           });
         };
-        const field = (label, value, fn, options, title) => {
+        const field = (label, value, fn, options, title, disabled = false, ariaLabel = label) => {
           const id = "kasuga-ik-field-" + ++ikInputSerial;
           const labelNode = h(
             "label",
@@ -2359,11 +2675,11 @@
           if (options)
             input = h("select-input", {
               props: { value, options },
-              attrs: { id, "aria-label": label },
+              attrs: { id, "aria-label": ariaLabel, ...(disabled ? { disabled: true } : {}) },
               on: { input: change(fn) },
             });
           else if (typeof value === "number") {
-            input = numeric(label, value, fn);
+            input = numeric(ariaLabel, value, fn, 1, disabled);
             input.data.attrs["data-input-id"] = id;
           } else
             input = h("input", {
@@ -2373,6 +2689,7 @@
                 type: typeof value === "boolean" ? "checkbox" : "text",
                 required: typeof value !== "boolean",
                 spellcheck: false,
+                ...(disabled ? { disabled: true } : {}),
               },
               domProps:
                 typeof value === "boolean" ? { checked: value } : { value },
@@ -2387,7 +2704,7 @@
             });
           return h(
             "div",
-            { class: "kasuga-field" },
+            { class: "kasuga-field" + (disabled ? " is-disabled" : "") },
             typeof value === "boolean" ? [input, labelNode] : [labelNode, input],
           );
         };
@@ -2597,17 +2914,66 @@
               Object.keys(vectors).find(
                 (k) => JSON.stringify(vectors[k]) === JSON.stringify(joint.axis),
               ) || "custom";
-            const jointNode = roleBranch(
-              key + ":joint:" + i,
-              i + 1 + ". " + joint.role,
-              joint.role,
-              "adjust",
-              [
+            const stateOptions = {
+              FREE: { name: "自由", icon: "lock_open" },
+              LIMITED: { name: "限位", icon: "linear_scale" },
+              LOCKED: { name: "锁死", icon: "lock" },
+            };
+            const presetOptions = {
+              hinge: { name: "HINGE", icon: "360" },
+              fixed: { name: "FIXED", icon: "block" },
+              free: { name: "FREE", icon: "open_with" },
+              custom: { name: "自定义", icon: "tune" },
+            };
+            const dofStates = ikJointDofStates(joint);
+            const withScales = (fn) => {
+              const previousCounts = c.links.map((link) => ikRotationDofCount(link));
+              fn();
+              ikResizeVariableScales(c, previousCounts);
+            };
+            const jointFields = [];
+            if (joint.dof?.translation !== undefined) {
+              const unsupportedTitle = "translation 已原样保留；当前版本不求解平移 DOF，也不会丢弃该字段。";
+              jointFields.push(
+                h("div", {
+                  class: "kasuga-field",
+                  attrs: { "data-unsupported": "translation" },
+                }, [
+                  h("label", { class: "kasuga-label", attrs: { title: unsupportedTitle } }, "translation"),
+                  h("span", { class: "kasuga-dof-flag", attrs: { title: unsupportedTitle } }, "未支持"),
+                ]),
+              );
+            }
+            jointFields.push(
+              field(
+                "预设",
+                ikJointPreset(joint),
+                (value) => withScales(() => ikSetJointPreset(joint, value)),
+                presetOptions,
+                "展开为显式 dof：HINGE 一轴限位+两轴锁死并对应 axis；FIXED 三轴锁死（游戏运行时拒绝求解）；FREE 三轴自由；自定义逐轴设定。",
+              ),
+            );
+            if (dofStates.every((state) => state === "LOCKED")) {
+              const fixedTitle = "三轴全 LOCKED 等于 FIXED；游戏运行时会拒绝该关节参与求解。";
+              jointFields.push(
+                h("div", {
+                  class: "kasuga-field",
+                  attrs: { "data-warning": "ik-fixed" },
+                }, [
+                  h("i", {
+                    class: "material-icons notranslate icon",
+                    attrs: { title: fixedTitle, "aria-label": "FIXED warning" },
+                  }, "warning"),
+                ]),
+              );
+            }
+            if (joint.type === "HINGE") {
+              jointFields.push(
                 field(
                   "轴预设",
                   preset,
                   (value) => {
-                    if (value !== "custom") joint.axis = vectors[value].slice();
+                    if (value !== "custom") ikSetJointAxis(joint, vectors[value]);
                   },
                   axes,
                 ),
@@ -2615,7 +2981,7 @@
                   "axis",
                   joint.axis,
                   (value) => {
-                    joint.axis = value;
+                    ikSetJointAxis(joint, value);
                   },
                   0.01,
                   "单位向量",
@@ -2629,21 +2995,65 @@
                   0.01,
                   "单位向量，且与 axis 正交",
                 ),
-                rotationField(
-                  "轴框架旋转",
-                  joint.frame_orientation,
-                  (value) => {
-                    joint.frame_orientation = value;
-                  },
-                  "°（XYZ）",
+              );
+            }
+            jointFields.push(
+              rotationField(
+                "轴框架旋转",
+                joint.frame_orientation,
+                (value) => {
+                  joint.frame_orientation = value;
+                },
+                "°（XYZ）",
+              ),
+            );
+            IK_DOF_AXES.forEach((axisKey, axisIndex) => {
+              const letter = axisKey.toUpperCase(),
+                state = dofStates[axisIndex],
+                limited = state === "LIMITED",
+                axisLimit = (prop) => {
+                  if (joint.dof?.rotation) {
+                    const value = joint.dof.rotation[axisKey]?.[prop];
+                    return joint.dof.rotation[axisKey]?.state === "LIMITED" && Number.isFinite(value) ? value : 0;
+                  }
+                  if (joint.type === "HINGE" && axisIndex === ikDisplayAxisIndex(joint))
+                    return Number.isFinite(joint[prop]) ? joint[prop] : 0;
+                  return 0;
+                };
+              jointFields.push(
+                field(
+                  `旋转 ${letter}`,
+                  state,
+                  (value) => withScales(() => ikSetAxisState(joint, axisKey, value)),
+                  stateOptions,
+                  "FREE 自由 / LIMITED 限位 / LOCKED 锁死；相对 BIND 零位，限位必须包含 0。",
                 ),
-                field("min", joint.min, (value) => {
-                  joint.min = value;
-                }, undefined, "°"),
-                field("max", joint.max, (value) => {
-                  joint.max = value;
-                }, undefined, "°"),
-              ],
+                field(
+                  "min",
+                  axisLimit("min"),
+                  (value) => ikSetAxisLimit(joint, axisKey, "min", value),
+                  undefined,
+                  `旋转 ${letter} min / °`,
+                  !limited,
+                  `旋转 ${letter} min`,
+                ),
+                field(
+                  "max",
+                  axisLimit("max"),
+                  (value) => ikSetAxisLimit(joint, axisKey, "max", value),
+                  undefined,
+                  `旋转 ${letter} max / °`,
+                  !limited,
+                  `旋转 ${letter} max`,
+                ),
+              );
+            });
+            const jointNode = roleBranch(
+              key + ":joint:" + i,
+              i + 1 + ". " + joint.role,
+              joint.role,
+              "adjust",
+              jointFields,
             );
             jointNode.showContextMenu = (event) =>
               openMenu(
@@ -2742,9 +3152,15 @@
                 }),
               ),
               ...c.solver.variable_scales.map((v, i) =>
-                field("关节 " + (i + 1) + " variable_scale", v, (value) => {
-                  c.solver.variable_scales.splice(i, 1, value);
-                }),
+                field(
+                  (c.solver.variable_scales.length === c.links.length
+                    ? "关节 "
+                    : "变量 ") + (i + 1) + " variable_scale",
+                  v,
+                  (value) => {
+                    c.solver.variable_scales.splice(i, 1, value);
+                  },
+                ),
               ),
               field(
                 "seed_strategy",
@@ -3948,6 +4364,8 @@
       #panel_kasuga_components .kasuga-row {display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
       #panel_kasuga_components .kasuga-row input {width:29%;min-width:0;flex:1}
       #panel_kasuga_components .kasuga-field {padding:6px 0;border-top:1px solid var(--color-border)}
+      #panel_kasuga_components .kasuga-field.is-disabled {opacity:.4;pointer-events:none}
+      #panel_kasuga_components .kasuga-dof-flag {display:inline-block;font-size:11px;padding:1px 6px;border:1px solid var(--color-border);opacity:.75}
       #panel_kasuga_components .kasuga-label {display:block;margin-bottom:5px;font-size:12px}
       #panel_kasuga_components .kasuga-label input {margin-right:6px}
       #panel_kasuga_components .kasuga-status {color:var(--color-accent);padding:6px 0;white-space:normal}
@@ -4403,6 +4821,10 @@
     const data = validate(capture()),
       project = Project,
       groups = new Map(groupList().map((g) => [g.uuid, g]));
+    if (data.ik) {
+      const reason = ikPreviewRejectReason(data.ik.asset);
+      if (reason) throw Error(reason);
+    }
     const libIk = !!data.ik;
     const hierarchy = [];
     // Java's editor keeps groups flat. Temporarily parent preview objects as a rig,
@@ -4586,20 +5008,23 @@
       const start = performance.now();
       targetIds.clear(); ik.asset.targets.forEach(t => targetIds.add(ik.role_bindings[t.source_role]));
       for (const chain of ik.asset.chains) {
-        const links = chain.links.map(j => groups.get(ik.role_bindings[j.role])),
-          tip = groups.get(ik.role_bindings[chain.effector_role])?.mesh,
-          target = ik.asset.targets.find(t => t.id === chain.target_id), goalObject = groups.get(ik.role_bindings[target.source_role])?.mesh;
+        const reject = ikPreviewRejectReason({ chains: [chain] });
+        if (reject) { preview.validationError = reject; continue; }
+        const effective = ikPreviewChain(chain);
+        const links = effective.links.map(j => groups.get(ik.role_bindings[j.role])),
+          tip = groups.get(ik.role_bindings[effective.effector_role])?.mesh,
+          target = ik.asset.targets.find(t => t.id === effective.target_id), goalObject = groups.get(ik.role_bindings[target.source_role])?.mesh;
         if (!tip || !goalObject || links.some(g => !g?.mesh)) { preview.validationError = "IK role 绑定的 Group 已不存在"; continue; }
-        const key = links.map(g => g.uuid).join(":") + ":" + ik.role_bindings[chain.effector_role];
-        let entry = runtimes.get(chain.id);
+        const key = links.map(g => g.uuid).join(":") + ":" + ik.role_bindings[effective.effector_role];
+        let entry = runtimes.get(effective.id);
         if (!entry || entry.key !== key) {
           const locals = links.map(g => ({position: g.mesh.position.toArray().map(v => v / IK_PIXELS_PER_BLOCK), orientation: bindRotations.get(g.uuid).slice(), scale: g.mesh.scale.x}));
           const relative = links.at(-1).mesh.matrixWorld.clone().invert().multiply(tip.matrixWorld), p = new THREE.Vector3(), q = new THREE.Quaternion(), scale = new THREE.Vector3();
           relative.decompose(p, q, scale);
-          entry = {key, runtime: createDlsRuntime(chain, locals, worldPose(links[0].mesh.parent), {position: p.multiplyScalar(1 / IK_PIXELS_PER_BLOCK).toArray(), orientation: q.toArray(), scale: scale.x}), corrections: null};
-          runtimes.set(chain.id, entry);
+          entry = {key, runtime: createDlsRuntime(effective, locals, worldPose(links[0].mesh.parent), {position: p.multiplyScalar(1 / IK_PIXELS_PER_BLOCK).toArray(), orientation: q.toArray(), scale: scale.x}), corrections: null};
+          runtimes.set(effective.id, entry);
         }
-        const runtime = entry.runtime; runtime.configure(chain);
+        const runtime = entry.runtime; runtime.configure(effective);
         Object.assign(runtime.rootParent, worldPose(links[0].mesh.parent));
         const relative = links.at(-1).mesh.matrixWorld.clone().invert().multiply(tip.matrixWorld), relativeP = new THREE.Vector3(),
           relativeQ = new THREE.Quaternion(), relativeScale = new THREE.Vector3();
@@ -4609,7 +5034,7 @@
           const obj = g.mesh, local = runtime.locals[i];
           local.position = obj.position.toArray().map(v => v / IK_PIXELS_PER_BLOCK); local.orientation = obj.quaternion.toArray(); local.scale = obj.scale.x;
           const input = obj.quaternion.clone(); if (entry.corrections) input.multiply(entry.corrections[i]);
-          return extractHingeAngle(bindRotations.get(g.uuid), chain.links[i], input.toArray(), 0);
+          return extractHingeAngle(bindRotations.get(g.uuid), effective.links[i], input.toArray(), 0);
         });
         const goal = worldPose(goalObject), offsetQ = new THREE.Quaternion().fromArray(target.source_offset.orientation),
           offsetP = new THREE.Vector3().fromArray(target.source_offset.position).multiplyScalar(goal.scale / IK_PIXELS_PER_BLOCK).applyQuaternion(new THREE.Quaternion().fromArray(goal.orientation));
@@ -4620,15 +5045,15 @@
           ? "HINGE local 必须使用有限正统一 scale" : "";
         let result;
         try {
-          if (preview.validationError || geometryError) result = {...diagnostics.get(chain.id), status: "INVALID_INPUT", angles: runtime.lastValid, message: geometryError};
+          if (preview.validationError || geometryError) result = {...diagnostics.get(effective.id), status: "INVALID_INPUT", angles: runtime.lastValid, message: geometryError};
           else result = runtime.solve(goal, target, seeds);
         } catch (error) {
-          result = {...diagnostics.get(chain.id), status: "INVALID_INPUT", angles: runtime.lastValid, message: error.message};
+          result = {...diagnostics.get(effective.id), status: "INVALID_INPUT", angles: runtime.lastValid, message: error.message};
         }
         if (result.angles) {
           // COMPOSE: base * inverse(base) * desired. Store only committed corrections.
           const corrections = links.map((g, i) => {
-            const desired = new THREE.Quaternion().fromArray(hingeLocalRotation(bindRotations.get(g.uuid), chain.links[i], result.angles[i]));
+            const desired = new THREE.Quaternion().fromArray(hingeLocalRotation(bindRotations.get(g.uuid), effective.links[i], result.angles[i]));
             const correction = g.mesh.quaternion.clone().invert().multiply(desired);
             g.mesh.quaternion.multiply(correction); g.mesh.updateMatrixWorld(true); return correction;
           });
@@ -4641,9 +5066,9 @@
         if (result.status !== "SATISFIED") {
           // Runtime residuals describe the pose actually retained by KEEP_LAST_VALID.
           const actual = worldPose(tip), orientation = new THREE.Quaternion().fromArray(actual.orientation),
-            tcp = new THREE.Vector3().fromArray(chain.effector_offset.position).multiplyScalar(actual.scale / IK_PIXELS_PER_BLOCK).applyQuaternion(orientation)
+            tcp = new THREE.Vector3().fromArray(effective.effector_offset.position).multiplyScalar(actual.scale / IK_PIXELS_PER_BLOCK).applyQuaternion(orientation)
               .add(new THREE.Vector3().fromArray(actual.position));
-          orientation.multiply(new THREE.Quaternion().fromArray(chain.effector_offset.orientation));
+          orientation.multiply(new THREE.Quaternion().fromArray(effective.effector_offset.orientation));
           const relative = new THREE.Quaternion().fromArray(goal.orientation).multiply(orientation.clone().invert()).normalize();
           if (relative.w < 0) relative.set(-relative.x, -relative.y, -relative.z, -relative.w);
           const sn = Math.hypot(relative.x, relative.y, relative.z), factor = sn < 1e-12 ? 0 : 2 * Math.atan2(sn, Math.abs(relative.w)) / sn,
