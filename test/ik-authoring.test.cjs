@@ -165,8 +165,8 @@ function host(groups, metadata = {}) {
   const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
   // Expose the actual host adapters without installing the unrelated editor GUI.
   vm.runInContext(source.replace('  Plugin.register("kasuga_model_components", {',
-    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars};\n  Plugin.register("kasuga_model_components", {'), context);
-  return { api: context.hostApi, project: context.Project, groups: Group.all, errors, edits, dialogs, document: context.document,BarItems,Toolbars,panel };
+    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars,syncLibIkSelectionFromOutliner,updateIkArrows,clearIkArrows};\n  Plugin.register("kasuga_model_components", {'), context);
+  return { api: context.hostApi, project: context.Project, groups: Group.all, Group, errors, edits, dialogs, document: context.document,BarItems,Toolbars,panel };
 }
 
 test("lib IK schema generates matching degree/pixel DLS settings for any chain length", () => {
@@ -1039,4 +1039,168 @@ test("preview accepts LIMITED/LOCKED translation and spherical DOF but rejects F
   assert.deepEqual(mapped.dof, chain.links[0].dof);
   singleLink.dof.rotation.y = FREE;
   assert.equal(core.ikPreviewRejectReason(single), null);
+});
+
+const close3 = (v, expected, eps = 1e-5) => v.forEach((x, i) => assert.ok(Math.abs(x - expected[i]) < eps, `${x} != ${expected[i]}`));
+const treeNodeById = (root, id) => root.querySelectorAll("li").find(node => node.id === id);
+const outlinerHeader = (li) => li?.children?.[0];
+
+test("axis presets fix a non-orthogonal reference_direction and preserve an orthogonal one", () => {
+  const f = fixture(), joint = f.asset.chains[0].links[0];
+  assert.deepEqual(copy(joint.axis), [0, 1, 0]);
+  assert.deepEqual(copy(joint.reference_direction), [1, 0, 0]);
+  // +Y -> +X preset with +X reference: still orthogonal, keep the user value.
+  core.ikSetJointAxis(joint, [1, 0, 0]);
+  assert.deepEqual(copy(joint.axis), [1, 0, 0]);
+  assert.deepEqual(copy(joint.reference_direction), [0, 1, 0]);
+  assert.deepEqual(copy(core.ikDefaultReferenceDirection([1, 0, 0])), [0, 1, 0]);
+  assert.deepEqual(copy(core.ikDefaultReferenceDirection([0, 1, 0])), [1, 0, 0]);
+  assert.deepEqual(copy(core.ikDefaultReferenceDirection([0, 0, 1])), [1, 0, 0]);
+  assert.deepEqual(copy(core.ikDefaultReferenceDirection([0, -1, 0])), [1, 0, 0]);
+  // +X axis with +X reference: not orthogonal, replace with deterministic default +Y.
+  const diagonal = { ...copy(joint), axis: [0, 0, 1], reference_direction: [1, 0, 0] };
+  core.ikSetJointAxis(diagonal, [1, 0, 0]);
+  assert.deepEqual(copy(diagonal.axis), [1, 0, 0]);
+  assert.deepEqual(copy(diagonal.reference_direction), [0, 1, 0]);
+  // Orthogonal reference survives a preset change (old +Z axis with +X reference -> +Y axis).
+  const preserved = { ...copy(joint), axis: [0, 0, 1], reference_direction: [1, 0, 0] };
+  core.ikSetJointAxis(preserved, [0, 1, 0]);
+  assert.deepEqual(copy(preserved.axis), [0, 1, 0]);
+  assert.deepEqual(copy(preserved.reference_direction), [1, 0, 0]);
+  // Manual arbitrary axis input repairs non-orthogonality too.
+  const manual = { ...copy(joint), axis: [0, 0, 1], reference_direction: [1, 0, 0] };
+  const s = Math.SQRT1_2;
+  core.ikSetJointAxis(manual, [s, s, 0]);
+  assert.ok(Math.abs(core.ikReferenceWorldDirection([0, 0, 0, 1], manual).reduce((sum, v, i) => sum + v * manual.axis[i], 0)) < 1e-5);
+  assert.equal(Math.abs(manual.reference_direction.reduce((sum, v) => sum + v * v, 0) - 1) < 1e-5, true);
+  // PRISMATIC never gains reference_direction.
+  const prismatic = { ...copy(joint), type: "PRISMATIC" };
+  delete prismatic.reference_direction;
+  core.ikSetJointAxis(prismatic, [1, 0, 0]);
+  assert.equal("reference_direction" in prismatic, false);
+  // Validate a repaired HINGE asset end-to-end.
+  const f2 = fixture(), fixed = f2.asset.chains[0].links[0];
+  core.ikSetJointAxis(fixed, [1, 0, 0]);
+  const ik = core.captureIk(f2.asset, f2.groups);
+  assert.deepEqual(core.validate({ ...f2.data, ik }), { ...f2.data, ik });
+});
+
+test("chain warning titles combine solve status, diagnostics and config reasons", () => {
+  const freeJoint = {
+    type: "HINGE", axis: [0, 0, 1], dof: {
+      rotation: { x: LOCKED, y: LOCKED, z: LIMITED(-90, 90) },
+      translation: { x: FREE, y: LOCKED, z: LOCKED },
+    },
+  };
+  const title = core.ikChainWarningTitle({
+    status: "INVALID_INPUT",
+    message: "ik.asset.chains.arm.links[0] (j1): translation FREE 尚未支持预览",
+    chain: { links: [freeJoint] },
+  });
+  assert.match(title, /INVALID_INPUT/);
+  assert.match(title, /translation FREE 尚未支持预览/);
+  assert.match(title, /FREE 平移未支持/);
+  assert.equal(title.includes("\n"), false);
+  const fixedChain = {
+    links: [{ type: "FIXED", dof: { rotation: { x: LOCKED, y: LOCKED, z: LOCKED } } }],
+  };
+  const fixedTitle = core.ikChainWarningTitle({
+    status: "STALLED",
+    text: "STALLED · p=0.100000 block · R=0.200000 rad",
+    validationError: "ik.reference_direction: must be orthogonal",
+    chain: fixedChain,
+  });
+  assert.match(fixedTitle, /STALLED/);
+  assert.match(fixedTitle, /p=0\.100000/);
+  assert.match(fixedTitle, /FIXED 全 LOCKED/);
+  assert.match(fixedTitle, /must be orthogonal/);
+  assert.equal(fixedTitle.includes("\n"), false);
+  // Duplicate wording is not repeated in one title.
+  const deduped = core.ikChainWarningTitle({
+    status: "INVALID_INPUT", message: "FREE 平移未支持", chain: { links: [freeJoint] },
+  });
+  assert.equal(deduped.split("FREE 平移未支持").length - 1, 1);
+});
+
+test("reference arrow world direction composes Group world rotation with frame_orientation", () => {
+  const joint = { reference_direction: [1, 0, 0], frame_orientation: [0, 0, 0, 1] };
+  close3(core.ikReferenceWorldDirection([0, 0, 0, 1], joint), [1, 0, 0]);
+  const z90 = [0, 0, Math.SQRT1_2, Math.SQRT1_2];
+  close3(core.ikReferenceWorldDirection(z90, joint), [0, 1, 0]);
+  const framed = { reference_direction: [1, 0, 0], frame_orientation: z90 };
+  close3(core.ikReferenceWorldDirection([0, 0, 0, 1], framed), [0, 1, 0]);
+  close3(core.ikReferenceWorldDirection(z90, framed), [-1, 0, 0]);
+  const diagonal = { reference_direction: [0, 1, 0], frame_orientation: core.quaternionFromDegrees([0, 0, 90]) };
+  close3(core.ikReferenceWorldDirection(core.quaternionFromDegrees([90, 0, 0]), diagonal), [-1, 0, 0], 1e-5);
+  assert.equal(core.ikReferenceWorldDirection([0, 0, 0, 1], { frame_orientation: [0, 0, 0, 1] }), null);
+});
+
+test("outliner group selection expands its tree node without collapsing and node clicks select one Group", () => {
+  const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
+  assert.equal(h.api.renderLibIk(root), true);
+  // Collapse the chain first via its native opener.
+  const chainLi = treeNodeById(root, "kasuga-ik-arm");
+  assert.equal(chainLi.children[1].hidden, false);
+  const opener = chainLi.children[0].children.find(n => n.className.includes("icon-open-state"));
+  opener.onclick();
+  const rootCollapsed = new Node("section");
+  h.api.renderLibIk(rootCollapsed);
+  assert.equal(treeNodeById(rootCollapsed, "kasuga-ik-arm").children[1].hidden, true);
+  // Selecting j3's Group expands the chain and selects its joint row.
+  h.Group.multi_selected = [h.groups[2]];
+  assert.equal(h.api.syncLibIkSelectionFromOutliner(), true);
+  const root2 = new Node("section");
+  h.api.renderLibIk(root2);
+  const expandedChain = treeNodeById(root2, "kasuga-ik-arm");
+  assert.equal(expandedChain.children[1].hidden, false);
+  const joint2 = treeNodeById(root2, "kasuga-ik-arm:joint:2");
+  assert.ok(outlinerHeader(joint2).className.includes("selected"));
+  // Selecting again keeps it expanded (never toggles closed); only one node is selected.
+  assert.equal(h.api.syncLibIkSelectionFromOutliner(), true);
+  const root3 = new Node("section");
+  h.api.renderLibIk(root3);
+  assert.equal(treeNodeById(root3, "kasuga-ik-arm").children[1].hidden, false);
+  assert.equal(root3.querySelectorAll("div").filter(n => (n.className || "").includes("outliner_object") &&
+    (n.className || "").includes("selected")).length, 1);
+  // Unbound Group is a no-op.
+  const unbound = { uuid: "not-bound", name: "unbound" };
+  h.Group.multi_selected = [unbound];
+  assert.equal(h.api.syncLibIkSelectionFromOutliner(), false);
+  // Clicking a tree node selects it, syncs the bound Group and clears the previous node.
+  const beforeSelected = h.groups[2].selected;
+  const root4 = new Node("section");
+  h.api.renderLibIk(root4);
+  const tipLi = treeNodeById(root4, "kasuga-ik-arm:tip");
+  h.groups[6].select = function () { this.selected = true; };
+  outlinerHeader(tipLi).onclick();
+  assert.equal(h.groups[6].selected, true);
+  const root5 = new Node("section");
+  h.api.renderLibIk(root5);
+  assert.ok(outlinerHeader(treeNodeById(root5, "kasuga-ik-arm:tip")).className.includes("selected"));
+  const selectedNodes = root5.querySelectorAll("div").filter(n => (n.className || "").includes("outliner_object") &&
+    (n.className || "").includes("selected"));
+  assert.equal(selectedNodes.length, 1);
+  assert.equal(beforeSelected, undefined);
+});
+
+test("tree to outliner sync is reentrant-safe and recursive outliner selection does not override the click", () => {
+  const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
+  h.api.renderLibIk(root);
+  let recursiveResult;
+  h.groups[1].select = function () {
+    h.Group.multi_selected = [h.groups[3]];
+    recursiveResult = h.api.syncLibIkSelectionFromOutliner();
+  };
+  const joint1 = treeNodeById(root, "kasuga-ik-arm:joint:1");
+  outlinerHeader(joint1).onclick();
+  assert.equal(recursiveResult, false);
+  const root2 = new Node("section");
+  h.api.renderLibIk(root2);
+  assert.ok(outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:joint:1")).className.includes("selected"));
+  assert.equal(outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:joint:3")).className.includes("selected"), false);
+  // After the guarded call returns, normal outliner -> tree sync still works.
+  assert.equal(h.api.syncLibIkSelectionFromOutliner(), true);
+  const root3 = new Node("section");
+  h.api.renderLibIk(root3);
+  assert.ok(outlinerHeader(treeNodeById(root3, "kasuga-ik-arm:joint:3")).className.includes("selected"));
 });

@@ -688,6 +688,7 @@
       }
       if (!Array.isArray(joint.reference_direction))
         joint.reference_direction = index === 0 ? [0, 1, 0] : [1, 0, 0];
+      ikFixReferenceDirection(joint);
       joint.type = "HINGE";
       if (joint.reference === undefined) joint.reference = "BIND";
       const existing = ikFindLimited(previous) ||
@@ -710,9 +711,33 @@
     }
     delete joint.min; delete joint.max;
   }
+  // Deterministic unit reference direction orthogonal to axis: ±X -> +Y, ±Y / ±Z -> +X.
+  function ikDefaultReferenceDirection(axis) {
+    const unit = Array.isArray(axis) && axis.length === 3 && length(axis) > 1e-10 ? norm(axis) : [0, 0, 1];
+    let best = [1, 0, 0], bestDot = Infinity;
+    for (const candidate of [[1, 0, 0], [0, 1, 0], [0, 0, 1]]) {
+      const d = Math.abs(dot(unit, candidate));
+      if (d < bestDot - 1e-9) { bestDot = d; best = candidate; }
+    }
+    if (bestDot <= 1e-9) return best.slice();
+    return norm(sub(best, mul(unit, dot(unit, best))));
+  }
+  function ikFixReferenceDirection(joint) {
+    if (!joint || joint.type === "PRISMATIC") return false;
+    if (!Array.isArray(joint.axis) || joint.axis.length !== 3) return false;
+    if (!Array.isArray(joint.reference_direction)) return false;
+    const axisLength = length(joint.axis);
+    if (!(axisLength > 1e-10)) return false;
+    const unitAxis = mul(joint.axis, 1 / axisLength), ref = joint.reference_direction,
+      refLength = Array.isArray(ref) && ref.length === 3 ? length(ref) : 0;
+    if (refLength > 1e-10 && Math.abs(dot(unitAxis, mul(ref, 1 / refLength))) <= 1e-4) return false;
+    joint.reference_direction = ikDefaultReferenceDirection(joint.axis);
+    return true;
+  }
   function ikSetJointAxis(joint, axis) {
     const previousIndex = ikFrameAxisIndex(joint.axis), nextIndex = ikFrameAxisIndex(axis);
     joint.axis = axis.slice();
+    if (joint.type !== "PRISMATIC") ikFixReferenceDirection(joint);
     if (nextIndex < 0 || previousIndex === nextIndex) return;
     const move = (axes) => {
       if (!axes) return;
@@ -840,6 +865,66 @@
       }
     }
     return next;
+  }
+  // Concise configuration reason(s) for a chain row warning title.
+  function ikChainConfigIssue(chain) {
+    const issues = [];
+    for (const joint of chain?.links || []) {
+      if (!joint) continue;
+      const rotation = ikJointDofStates(joint), translation = ikTranslationDofStates(joint);
+      if (translation.includes("FREE")) issues.push("FREE 平移未支持（translation）");
+      if (rotation.every(state => state === "LOCKED") && translation.every(state => state === "LOCKED"))
+        issues.push("FIXED 全 LOCKED");
+    }
+    const prismatic = (chain?.links || []).some(joint => joint?.type === "PRISMATIC");
+    if (prismatic && (chain?.links || []).some(joint => joint?.type === "PRISMATIC" &&
+      ikTranslationDofStates(joint).every(state => state === "LOCKED")))
+      issues.push("translation 未支持");
+    return [...new Set(issues)].join("；");
+  }
+  function ikChainWarningTitle({ status, message, text, reason, validationError, chain } = {}) {
+    const parts = [];
+    const add = (part) => {
+      if (!part) return;
+      const value = String(part).trim();
+      if (!value || parts.some(existing => existing === value || existing.includes(value))) return;
+      const shorter = parts.findIndex(existing => value.includes(existing));
+      if (shorter >= 0) parts[shorter] = value;
+      else parts.push(value);
+    };
+    add(status);
+    add(message || text);
+    add(reason || ikChainConfigIssue(chain));
+    add(validationError);
+    return parts.join(" · ");
+  }
+  // Left tree node corresponding to an asset role (joint / tip / target / chain row).
+  function ikRoleNode(asset, role) {
+    if (!asset || !role) return null;
+    const target = (asset.targets || []).find(t => t.source_role === role);
+    if (target) {
+      const chain = (asset.chains || []).find(c => c.target_id === target.id);
+      return chain
+        ? { key: `${chain.id}:target`, chainId: chain.id, kind: "target" }
+        : { key: `orphan:${target.id}`, chainId: null, kind: "target", expandRows: ["unattached"] };
+    }
+    for (const chain of asset.chains || []) {
+      if (chain.effector_role === role) return { key: `${chain.id}:tip`, chainId: chain.id, kind: "tip" };
+      if (chain.root === role) return { key: chain.id, chainId: chain.id, kind: "chain" };
+      const index = (chain.links || []).findIndex(joint => joint.role === role);
+      if (index >= 0) return { key: `${chain.id}:joint:${index}`, chainId: chain.id, kind: "joint", index };
+    }
+    return null;
+  }
+  // World reference direction = Group world rotation × frame_orientation × reference_direction.
+  function ikReferenceWorldDirection(worldQuaternion, joint) {
+    if (!joint || !Array.isArray(joint.reference_direction)) return null;
+    if (!Array.isArray(worldQuaternion) || worldQuaternion.length !== 4) return null;
+    const q = [0, 0, 0, 1];
+    ikQuatMultiply(worldQuaternion, joint.frame_orientation || [0, 0, 0, 1], q);
+    const out = [0, 0, 0];
+    ikQuatRotate(q, joint.reference_direction, out);
+    return out;
   }
   function hingeLink(role) {
     return { role, type: "HINGE", reference: "BIND", frame_orientation: [0, 0, 0, 1],
@@ -1889,6 +1974,8 @@
     ikTranslationDofCount, ikJointVariableCount, ikTranslationVariables, ikJointVariables,
     ikPreviewRejectReason, ikPreviewChain, ikSetJointPreset, ikSetAxisState, ikSetAxisLimit,
     ikSetTranslationState, ikSetTranslationLimit, ikSetJointAxis, ikResizeVariableScales,
+    ikDefaultReferenceDirection, ikFixReferenceDirection, ikChainConfigIssue, ikChainWarningTitle,
+    ikRoleNode, ikReferenceWorldDirection,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
     IK_PIXELS_PER_BLOCK, projectHingeAngle, hingeLocalRotation, extractHingeAngle, createDlsRuntime,
     projectSphericalAngles, sphericalLocalRotation, extractSphericalAngles,
@@ -2524,6 +2611,16 @@
       transaction: Object,
       panel: Object,
     },
+    watch: {
+      value: {
+        deep: true,
+        handler(next) {
+          if (!Array.isArray(next) || !this.coordinateResource) return;
+          this.coordinateValues = next.slice();
+          this.coordinateResource.update();
+        },
+      },
+    },
     render(h) {
       return h("div", {
         attrs: {
@@ -2554,6 +2651,12 @@
     },
   };
   let libIkVue;
+  // Set in renderLibIk while the liber IK panel is mounted; used by outliner/tree sync.
+  let libIkSelectionSync = null;
+  // Reentrancy guard: tree click -> native outliner select must not feed back into tree sync.
+  let ikSelectionSyncing = false;
+  let ikArrowOverlay = null;
+  const ikArrowObjects = new Map(), IK_ARROW_COLOR = 0xff8c00, IK_ARROW_LENGTH = 16;
   // One native toolbar per plugin instance: a new Action or Toolbar on every panel
   // render would grow BarItems and Toolbars across plugin reloads.
   let libIkBar;
@@ -2626,7 +2729,162 @@
   function destroyLibIkUI() {
     libIkVue?.$destroy();
     libIkVue = null;
+    libIkSelectionSync = null;
     libIkAddState.handlers = null;
+  }
+  function selectedOutlinerGroup() {
+    const candidates = [];
+    if (typeof Group !== "undefined" && Array.isArray(Group.multi_selected)) candidates.push(...Group.multi_selected);
+    if (typeof Outliner !== "undefined" && Array.isArray(Outliner.selected)) candidates.push(...Outliner.selected);
+    for (const node of candidates) {
+      let current = node;
+      for (let depth = 0; current && depth < 64; depth++) {
+        if (typeof Group !== "undefined" && current instanceof Group)
+          return { group: current, hasSelection: true };
+        current = current.parent && current.parent !== "root" ? current.parent : null;
+      }
+    }
+    return { group: null, hasSelection: candidates.length > 0 };
+  }
+  function scrollIkNodeIntoView(key) {
+    if (!key || typeof document === "undefined" || !document.getElementById) return false;
+    const node = document.getElementById("kasuga-ik-" + key);
+    if (!node || typeof node.scrollIntoView !== "function") return false;
+    node.scrollIntoView({ block: "nearest" });
+    return true;
+  }
+  function syncLibIkSelectionFromOutliner() {
+    if (ikSelectionSyncing) return false;
+    if (!Project || configMode !== "ik") return false;
+    const sync = libIkSelectionSync;
+    if (!sync || sync.project !== Project || !sync.draft) return false;
+    const state = sync.state, { group, hasSelection } = selectedOutlinerGroup();
+    if (!group) {
+      if (!hasSelection && state.selectedNode != null) {
+        state.selectedNode = null;
+        state.pendingScroll = null;
+        return true;
+      }
+      return false;
+    }
+    const bindings = sync.draft.role_bindings || {};
+    const role = Object.keys(bindings).find(key => bindings[key] === group.uuid);
+    if (!role) return false;
+    const target = ikRoleNode(sync.draft.asset, role);
+    if (!target) return false;
+    if (target.chainId) {
+      state.open.add(target.chainId);
+      state.selected = target.chainId;
+    }
+    for (const row of target.expandRows || []) state.rows.add(row);
+    state.selectedNode = target.key;
+    state.pendingScroll = target.key;
+    return true;
+  }
+  function disposeIkArrowObject(object) {
+    if (!object) return;
+    object.parent?.remove?.(object);
+    object.traverse?.((child) => {
+      child.geometry?.dispose?.();
+      if (Array.isArray(child.material)) child.material.forEach(material => material.dispose?.());
+      else child.material?.dispose?.();
+    });
+  }
+  function clearIkArrows() {
+    for (const entry of ikArrowObjects.values()) disposeIkArrowObject(entry.arrow);
+    ikArrowObjects.clear();
+    if (ikArrowOverlay) {
+      ikArrowOverlay.parent?.remove?.(ikArrowOverlay);
+      ikArrowOverlay.traverse?.((child) => {
+        child.geometry?.dispose?.();
+        if (Array.isArray(child.material)) child.material.forEach(material => material.dispose?.());
+        else child.material?.dispose?.();
+      });
+      ikArrowOverlay = null;
+    }
+  }
+  function ikSelectedArrowSpecs(currentState) {
+    if (!Project || configMode !== "ik") return [];
+    const sync = libIkSelectionSync;
+    const ik = sync && sync.project === Project && sync.draft ? sync.draft : Project.kasuga_metadata?.ik;
+    const selectedNode = currentState?.selectedNode ?? ikTreeState.get(Project)?.selectedNode;
+    if (!ik?.asset || !ik.role_bindings || !selectedNode) return [];
+    const specs = [];
+    const addJoint = (chain, joint, index) => {
+      if (!joint || !Array.isArray(joint.reference_direction)) return;
+      if (ikJointDofStates(joint).every(state => state === "LOCKED")) return;
+      const uuid = ik.role_bindings[joint.role];
+      const group = groupList().find(candidate => candidate.uuid === uuid);
+      if (!group?.mesh) return;
+      const worldQ = group.mesh.getWorldQuaternion(new THREE.Quaternion()).toArray();
+      const direction = ikReferenceWorldDirection(worldQ, joint);
+      if (!direction) return;
+      const origin = group.mesh.getWorldPosition(new THREE.Vector3());
+      specs.push({
+        key: `${chain.id}:${index}`,
+        origin,
+        direction: new THREE.Vector3().fromArray(direction).normalize(),
+      });
+    };
+    for (const chain of ik.asset.chains || []) {
+      if (selectedNode === chain.id) {
+        (chain.links || []).forEach((joint, index) => addJoint(chain, joint, index));
+        return specs;
+      }
+      const prefix = chain.id + ":joint:";
+      if (selectedNode.startsWith(prefix)) {
+        const index = Number(selectedNode.slice(prefix.length));
+        if (Number.isInteger(index) && chain.links?.[index]) addJoint(chain, chain.links[index], index);
+        return specs;
+      }
+    }
+    return specs;
+  }
+  function updateIkArrows() {
+    if (typeof THREE === "undefined" || typeof Canvas === "undefined" || !Canvas.scene) {
+      clearIkArrows();
+      return;
+    }
+    const specs = ikSelectedArrowSpecs();
+    if (!specs.length) {
+      clearIkArrows();
+      return;
+    }
+    Canvas.scene.updateMatrixWorld(true);
+    if (!ikArrowOverlay || ikArrowOverlay.parent !== Canvas.scene) {
+      if (ikArrowOverlay) clearIkArrows();
+      ikArrowOverlay = new THREE.Group();
+      ikArrowOverlay.name = "Kasuga IK reference arrows";
+      ikArrowOverlay.no_export = true;
+      Canvas.scene.add(ikArrowOverlay);
+    }
+    const active = new Set();
+    for (const spec of specs) {
+      active.add(spec.key);
+      let entry = ikArrowObjects.get(spec.key);
+      if (!entry) {
+        const arrow = new THREE.ArrowHelper(spec.direction, spec.origin, IK_ARROW_LENGTH, IK_ARROW_COLOR, 4, 2);
+        arrow.name = "Kasuga IK reference arrow: " + spec.key;
+        arrow.no_export = true;
+        arrow.traverse?.((child) => {
+          if (child.material) {
+            child.material.depthTest = false;
+            child.material.depthWrite = false;
+          }
+          child.renderOrder = 1000;
+        });
+        entry = { arrow };
+        ikArrowObjects.set(spec.key, entry);
+      }
+      entry.arrow.position.copy(spec.origin);
+      entry.arrow.setDirection(spec.direction);
+      if (entry.arrow.parent !== ikArrowOverlay) ikArrowOverlay.add(entry.arrow);
+    }
+    for (const [key, entry] of [...ikArrowObjects]) {
+      if (active.has(key)) continue;
+      disposeIkArrowObject(entry.arrow);
+      ikArrowObjects.delete(key);
+    }
   }
   // Transplant only the native outliner rules scoped to #cubes_list.
   // All row/icon/name/hover/selection styles are global Blockbench classes.
@@ -2749,9 +3007,11 @@
       a = draft?.asset;
     const state = ikTreeState.get(project) || {
       selected: a?.chains[0].id,
+      selectedNode: null,
       open: new Set(a ? [a.chains[0].id] : []),
       rows: new Set(),
     };
+    if (!("selectedNode" in state)) state.selectedNode = null;
     if (a && !a.chains.some((c) => c.id === state.selected)) {
       state.selected = a.chains[0].id;
       state.open.add(state.selected);
@@ -2780,17 +3040,19 @@
       });
       return next;
     };
+    const remapKey = (key) => {
+      if (key == null) return key;
+      const old = [...chainKeys.keys()]
+        .sort((x, y) => y.length - x.length)
+        .find((id) => key === id || key.startsWith(id + ":"));
+      return old ? chainKeys.get(old).id + key.slice(old.length) : key;
+    };
     const nextState = () => ({
       selected: chainKeys.get(state.selected)?.id || state.selected,
+      selectedNode: remapKey(state.selectedNode),
+      pendingScroll: state.pendingScroll ? remapKey(state.pendingScroll) : null,
       open: new Set([...state.open].map((key) => chainKeys.get(key)?.id || key)),
-      rows: new Set(
-        [...state.rows].map((key) => {
-          const old = [...chainKeys.keys()]
-            .sort((x, y) => y.length - x.length)
-            .find((id) => key.startsWith(id + ":"));
-          return old ? chainKeys.get(old).id + key.slice(old.length) : key;
-        }),
-      ),
+      rows: new Set([...state.rows].map(remapKey)),
     });
     const groupOptions = () =>
       Object.fromEntries([
@@ -2856,8 +3118,23 @@
         selectRole(role) {
           const group = groupList().find((g) => g.uuid === draft?.role_bindings[role]);
           if (!group) throw Error("ik.role_bindings." + role + ": missing UUID");
-          Modes.options.edit.select();
-          group.select();
+          if (typeof Modes !== "undefined" && Modes.options?.edit?.select) Modes.options.edit.select();
+          if (typeof group.select === "function") group.select();
+        },
+        selectNodeGroup(role) {
+          if (!role || !draft) return false;
+          const group = groupList().find((g) => g.uuid === draft.role_bindings?.[role]);
+          if (!group) return false;
+          ikSelectionSyncing = true;
+          try {
+            if (typeof Modes !== "undefined" && Modes.options?.edit?.select) Modes.options.edit.select();
+            if (typeof group.select === "function") group.select();
+            else group.selected = true;
+          } finally {
+            ikSelectionSyncing = false;
+          }
+          updateIkArrows();
+          return true;
         },
         focusChainName(node) {
           const input = document.getElementById?.(node?.uuid)?.querySelector("input");
@@ -3181,6 +3458,15 @@
           });
         const openMenu = (event, kind, handlers, context) =>
           new Menu(menuItems(kind, handlers, context)).open(event);
+        const selectTreeNode = (nodeKey, role, chainKey) => {
+          view.changed(() => {
+            state.selectedNode = nodeKey;
+            if (chainKey) state.selected = chainKey;
+            state.pendingScroll = null;
+          });
+          if (role) view.selectNodeGroup(role);
+          updateIkArrows();
+        };
         const roleFields = (role) => [
           field(
             "role",
@@ -3265,6 +3551,11 @@
                 chains: a.chains.map((chain) => chain.id),
               },
             );
+          target.selected = state.selectedNode === key;
+          target.clickSelect = () => {
+            target.isOpen = !target.isOpen;
+            selectTreeNode(key, t.source_role, referencedBy ?? null);
+          };
           return target;
         };
         const rows = (a?.chains || []).map((c) => {
@@ -3334,7 +3625,7 @@
             };
             const jointFields = [];
             if (translationStates.includes("FREE")) {
-              const unsupportedTitle = "FREE 平移已原样保留；游戏侧 bind 暂不支持 FREE 平移，也不会丢弃该字段。";
+              const unsupportedTitle = "FREE 平移未支持（translation）";
               jointFields.push(
                 h("div", {
                   class: "kasuga-field",
@@ -3356,7 +3647,7 @@
             );
             if (dofStates.every((state) => state === "LOCKED") &&
                 translationStates.every((state) => state === "LOCKED")) {
-              const fixedTitle = "三轴全 LOCKED 等于 FIXED；游戏运行时会拒绝该关节参与求解。";
+              const fixedTitle = "FIXED 全 LOCKED，不参与求解";
               jointFields.push(
                 h("div", {
                   class: "kasuga-field",
@@ -3530,11 +3821,10 @@
                   tail: i === c.links.length - 1,
                 },
               );
+            jointNode.selected = state.selectedNode === key + ":joint:" + i;
             jointNode.clickSelect = () => {
-              view.changed(() => {
-                state.selected = key;
-              });
               jointNode.isOpen = !jointNode.isOpen;
+              selectTreeNode(key + ":joint:" + i, joint.role, key);
             };
             return jointNode;
           });
@@ -3576,11 +3866,10 @@
                 bound: !!groupList().find((g) => g.uuid === draft.role_bindings[c.effector_role]),
               },
             );
+          tip.selected = state.selectedNode === key + ":tip";
           tip.clickSelect = () => {
-            view.changed(() => {
-              state.selected = key;
-            });
             tip.isOpen = !tip.isOpen;
+            selectTreeNode(key + ":tip", c.effector_role, key);
           };
           children.push(tip);
           const labels = {
@@ -3641,26 +3930,46 @@
           const node = treeNode(key, c.id, "chain", children, state.open);
           node.chainId = c.id;
           node.chainIcon = chainIcon;
-          const solve = this.solveStatus?.[c.id];
-          node.statusIcon =
-            solve && solve.status !== "SATISFIED"
-              ? h(
-                  "i",
-                  {
-                    class: "material-icons notranslate icon",
-                    attrs: { title: solve.text, "aria-label": solve.status },
+          const solve = this.solveStatus?.[c.id],
+            configReason = ikChainConfigIssue(c),
+            liveValidationError = preview?.project === project && preview.libIk ? preview.validationError : "",
+            solveFailed = solve && solve.status !== "SATISFIED",
+            issueStatus = solveFailed
+              ? solve.status
+              : (configReason || liveValidationError) ? "INVALID_INPUT" : "";
+          node.statusIcon = issueStatus
+            ? h(
+                "i",
+                {
+                  class: "material-icons notranslate icon",
+                  attrs: {
+                    title: ikChainWarningTitle({
+                      status: issueStatus,
+                      message: solve?.message,
+                      text: solve?.text,
+                      reason: configReason,
+                      validationError: liveValidationError,
+                      chain: c,
+                    }),
+                    "aria-label": issueStatus,
                   },
-                  solve.status === "INVALID_INPUT" ? "error" : "warning",
-                )
-              : null;
-          node.selected = state.selected === key;
-          node.selectOnly = () =>
+                },
+                issueStatus === "INVALID_INPUT" || liveValidationError ? "error" : "warning",
+              )
+            : null;
+          node.selected = state.selectedNode === key;
+          node.selectOnly = () => {
             this.changed(() => {
+              state.selectedNode = key;
               state.selected = key;
+              state.pendingScroll = null;
             });
+            if (c.root) this.selectNodeGroup(c.root);
+            updateIkArrows();
+          };
           node.clickSelect = () => {
-            node.selectOnly();
             node.isOpen = !node.isOpen;
+            selectTreeNode(key, c.root, key);
           };
           node.onRename = change((value) => {
             c.id = value;
@@ -3797,7 +4106,28 @@
         ]);
       },
     });
+    libIkSelectionSync = {
+      project,
+      state,
+      get draft() { return draft; },
+      flush() {
+        if (libIkVue) libIkVue.revision++;
+        const pending = state.pendingScroll;
+        if (!pending) return;
+        state.pendingScroll = null;
+        const run = () => scrollIkNodeIntoView(pending);
+        if (libIkVue?.$nextTick) libIkVue.$nextTick(run);
+        else run();
+      },
+    };
     libIkVue.$mount(container);
+    const pendingScroll = state.pendingScroll;
+    if (pendingScroll) {
+      state.pendingScroll = null;
+      const run = () => scrollIkNodeIntoView(pendingScroll);
+      if (libIkVue.$nextTick) libIkVue.$nextTick(run);
+      else run();
+    }
     // The add toolbar drives the current draft, so it is re-pointed on every render.
     const selectedChain = a ? a.chains.find((c) => c.id === state.selected) || a.chains[0] : undefined;
     libIkAddState.handlers = {
@@ -3817,11 +4147,11 @@
     return !!existing;
   }
   function refreshConfig(force = false) {
-    if (!configPanel || !Project) return;
+    if (!configPanel || !Project) { clearIkArrows(); return; }
     const bones = selectedBones(),
       key =
         Project.uuid + ":" + configMode + ":" + bones.map((b) => b.uuid).join();
-    if (!force && key === selectionKey) return;
+    if (!force && key === selectionKey) { updateIkArrows(); return; }
     selectionKey = key;
     panelState = { bones: bones.map((b) => b.uuid), values: {}, fields: {} };
     const root = configPanel.node;
@@ -3838,7 +4168,7 @@
       `已选择 ${bones.length} 根骨骼：${bones.map((b) => b.name).join("、") || "点击水滴骨骼或大纲中的组"}`,
     );
     root.append(status);
-    if (configMode === "ik" && renderLibIk(root)) { rebuildEditor(); return; }
+    if (configMode === "ik" && renderLibIk(root)) { rebuildEditor(); updateIkArrows(); return; }
     const hint = element(
       "p",
       { className: "kasuga-hint" },
@@ -4055,6 +4385,7 @@
     );
     root.append(syncSection);
     rebuildEditor();
+    updateIkArrows();
   }
   function commitConfig(
     change = panelState,
@@ -4950,7 +5281,17 @@
           return;
         }
       }
+      if (ikSelectionSyncing) {
+        // Tree -> native outliner selection: keep the mounted tree (inline rename
+        // focus and panel scroll) and only refresh the arrow overlay.
+        updateIkArrows();
+        return;
+      }
+      const synced = syncLibIkSelectionFromOutliner();
+      const previousKey = selectionKey;
       refreshConfig();
+      if (synced && selectionKey === previousKey) libIkSelectionSync?.flush();
+      updateIkArrows();
     });
     for (const event of [
       "finished_edit",
@@ -5285,6 +5626,7 @@
       if (obj.material) obj.material.dispose();
     });
     old.texture.dispose();
+    updateIkArrows();
   }
   function startPreview() {
     if (preview) {
@@ -5483,12 +5825,20 @@
       targetIds.clear(); ik.asset.targets.forEach(t => targetIds.add(ik.role_bindings[t.source_role]));
       for (const chain of ik.asset.chains) {
         const reject = ikPreviewRejectReason({ chains: [chain] });
-        if (reject) { preview.validationError = reject; continue; }
+        if (reject) {
+          preview.validationError = reject;
+          diagnostics.set(chain.id, { status: "INVALID_INPUT", message: reject });
+          continue;
+        }
         const effective = ikPreviewChain(chain);
         const links = effective.links.map(j => groups.get(ik.role_bindings[j.role])),
           tip = groups.get(ik.role_bindings[effective.effector_role])?.mesh,
           target = ik.asset.targets.find(t => t.id === effective.target_id), goalObject = groups.get(ik.role_bindings[target.source_role])?.mesh;
-        if (!tip || !goalObject || links.some(g => !g?.mesh)) { preview.validationError = "IK role 绑定的 Group 已不存在"; continue; }
+        if (!tip || !goalObject || links.some(g => !g?.mesh)) {
+          preview.validationError = "IK role 绑定的 Group 已不存在";
+          diagnostics.set(chain.id, { status: "INVALID_INPUT", message: preview.validationError });
+          continue;
+        }
         const key = links.map(g => g.uuid).join(":") + ":" + ik.role_bindings[effective.effector_role] +
           ":" + effective.links.map(j => ikJointVariables(j).map(v => v.kind[0] + v.axis).join(",")).join(":");
         let entry = runtimes.get(effective.id);
@@ -5523,7 +5873,7 @@
           ? "IK local 必须使用有限正统一 scale" : "";
         let result;
         try {
-          if (preview.validationError || geometryError) result = {...diagnostics.get(effective.id), status: "INVALID_INPUT", angles: runtime.lastValid, message: geometryError};
+          if (geometryError) result = {...diagnostics.get(effective.id), status: "INVALID_INPUT", angles: runtime.lastValid, message: geometryError};
           else result = runtime.solve(goal, target, seeds);
         } catch (error) {
           result = {...diagnostics.get(effective.id), status: "INVALID_INPUT", angles: runtime.lastValid, message: error.message};
@@ -5570,11 +5920,13 @@
         diagnostics.set(chain.id, result);
       }
       for (const id of runtimes.keys()) if (!ik.asset.chains.some(c => c.id === id)) runtimes.delete(id);
+      for (const id of diagnostics.keys()) if (!ik.asset.chains.some(c => c.id === id)) diagnostics.delete(id);
       preview.solveMilliseconds = performance.now() - start;
       if (libIkVue && performance.now() - (preview.statusTime || 0) > 250) {
         // Successful chains stay silent; failures show a native icon on the row.
         const solveStatus = Object.fromEntries([...diagnostics].map(([id, r]) => [id, {
           status: r.status,
+          message: r.message || "",
           text: r.message || `${r.status} · p=${r.positionResidual?.toFixed(6) ?? "—"} block · R=${r.orientationResidual?.toFixed(6) ?? "—"} rad`,
         }]));
         // Assigning on every tick would re-render the tree at 4 Hz.
@@ -5903,6 +6255,7 @@
           else preview.prepareRender();
           updateEditor();
         }
+        updateIkArrows();
         return render.apply(this, args);
       };
       Preview.prototype.render = renderWithLibIk;
@@ -5914,6 +6267,7 @@
           previewFrame++;
           if (preview && !preview.libIk && !preview.manual && !(Animator.open && Timeline.playing)) preview.tick();
           if (!preview?.libIk) updateEditor();
+          updateIkArrows();
         }),
       );
       listen(
@@ -5990,8 +6344,9 @@
         .reverse()
         .forEach((dispose) => dispose());
       stopPreview();
-      Formats.java_block.locators = originalJavaLocators;
       listeners.splice(0).forEach((dispose) => dispose());
+      clearIkArrows();
+      Formats.java_block.locators = originalJavaLocators;
       actions.splice(0).forEach((action) => action.delete());
       properties.splice(0).forEach((property) => property.delete());
       delete window.KasugaModelComponents;
