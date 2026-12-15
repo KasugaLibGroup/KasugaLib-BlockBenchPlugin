@@ -3127,7 +3127,9 @@
           if (!group) return false;
           ikSelectionSyncing = true;
           try {
-            if (typeof Modes !== "undefined" && Modes.options?.edit?.select) Modes.options.edit.select();
+            // Selecting a tree node must not leave the config mode it belongs to.
+            if (!inConfigMode() && typeof Modes !== "undefined" && Modes.options?.edit?.select)
+              Modes.options.edit.select();
             if (typeof group.select === "function") group.select();
             else group.selected = true;
           } finally {

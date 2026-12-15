@@ -141,7 +141,9 @@ function host(groups, metadata = {}) {
       this.$el = this.options.render.call(this,h);container.append(this.$el);this.options.mounted?.call(this);return this;
     }
   }
-  const context = vm.createContext({ Group, Locator: { all: [] },
+  const modeSwitches = [];
+  const Modes = { id: "kasuga_ik_mode", edit: false, options: { edit: { select() { modeSwitches.push("edit"); } } } };
+  const context = vm.createContext({ Group, Locator: { all: [] }, Modes,
     Vue,NumSlider,Toolbar,BarItems,Toolbars,
     Plugin: { register() {} }, Project: { kasuga_metadata: copy(metadata) },
     Canvas: { updateAll() {} }, Blockbench: { showMessageBox: value => errors.push(value.message), getIconNode: name => Object.assign(new Node("i"), {textContent: name}) },
@@ -166,7 +168,7 @@ function host(groups, metadata = {}) {
   // Expose the actual host adapters without installing the unrelated editor GUI.
   vm.runInContext(source.replace('  Plugin.register("kasuga_model_components", {',
     '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars,syncLibIkSelectionFromOutliner,updateIkArrows,clearIkArrows};\n  Plugin.register("kasuga_model_components", {'), context);
-  return { api: context.hostApi, project: context.Project, groups: Group.all, Group, errors, edits, dialogs, document: context.document,BarItems,Toolbars,panel };
+  return { api: context.hostApi, project: context.Project, groups: Group.all, Group, Modes, modeSwitches, errors, edits, dialogs, document: context.document,BarItems,Toolbars,panel };
 }
 
 test("lib IK schema generates matching degree/pixel DLS settings for any chain length", () => {
@@ -1203,4 +1205,48 @@ test("tree to outliner sync is reentrant-safe and recursive outliner selection d
   const root3 = new Node("section");
   h.api.renderLibIk(root3);
   assert.ok(outlinerHeader(treeNodeById(root3, "kasuga-ik-arm:joint:3")).className.includes("selected"));
+});
+
+test("tree node clicks keep the current config mode while the outline button still switches to edit", () => {
+  const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
+  assert.equal(h.api.renderLibIk(root), true);
+  const bindSelect = (group) => {
+    group.select = function () {
+      this.selected = true;
+      h.Group.multi_selected = [this];
+    };
+  };
+  f.groups.slice(0, 7).forEach(bindSelect);
+  outlinerHeader(treeNodeById(root, "kasuga-ik-arm:joint:1")).onclick();
+  assert.deepEqual(h.modeSwitches, []);
+  assert.equal(h.Modes.id, "kasuga_ik_mode");
+  assert.equal(f.groups[1].selected, true);
+  assert.deepEqual(h.Group.multi_selected, [f.groups[1]]);
+  const root2 = new Node("section");
+  h.api.renderLibIk(root2);
+  const selectedNodes = root2.querySelectorAll("div").filter(n => (n.className || "").includes("outliner_object") &&
+    (n.className || "").includes("selected"));
+  assert.equal(selectedNodes.length, 1);
+  assert.ok(outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:joint:1")).className.includes("selected"));
+  // Physics config mode also stays put for node clicks.
+  h.Modes.id = "kasuga_physics_mode";
+  outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:tip")).onclick();
+  assert.deepEqual(h.modeSwitches, []);
+  assert.equal(h.Modes.id, "kasuga_physics_mode");
+  assert.equal(f.groups[6].selected, true);
+  // In plain edit mode a node click still targets edit mode.
+  h.Modes.id = "edit";
+  const root3 = new Node("section");
+  h.api.renderLibIk(root3);
+  outlinerHeader(treeNodeById(root3, "kasuga-ik-arm")).onclick();
+  assert.deepEqual(h.modeSwitches, ["edit"]);
+  // The explicit "在大纲选择" button keeps switching to edit mode from config mode.
+  h.Modes.id = "kasuga_ik_mode";
+  h.modeSwitches.length = 0;
+  const root4 = new Node("section");
+  h.api.renderLibIk(root4);
+  const outlineButton = root4.querySelectorAll("button").find(n => n.textContent === "在大纲选择");
+  assert.ok(outlineButton);
+  outlineButton.onclick();
+  assert.deepEqual(h.modeSwitches, ["edit"]);
 });
