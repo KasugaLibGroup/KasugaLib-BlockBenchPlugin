@@ -96,37 +96,140 @@
     const n = Math.hypot(...v), raw = n <= 1e-6 ? 0 : Math.atan2(dot(mul(v, 1 / n), cross(axis, joint.reference_direction)), Math.max(-1, Math.min(1, dot(mul(v, 1 / n), joint.reference_direction))));
     return Number.isFinite(seed) ? raw + ikRint((seed - raw) / (2 * Math.PI)) * 2 * Math.PI : raw;
   }
+  const ikNearestAngle = (q, seed) => Number.isFinite(seed) ? q + ikRint((seed - q) / (2 * Math.PI)) * 2 * Math.PI : q;
+  function ikRotationVariables(joint) {
+    if (!joint.dof) {
+      if (joint.type === "FREE_ROTATION") return [0, 1, 2].map(axis => ({axis, state: "FREE"}));
+      if (joint.type === "FIXED") return [];
+      return [{axis: ikFrameAxisIndex(joint.axis), state: "LIMITED", min: joint.min * IK_RAD, max: joint.max * IK_RAD}];
+    }
+    return IK_DOF_AXES.flatMap((key, axis) => {
+      const limit = joint.dof.rotation?.[key];
+      return !limit || limit.state === "LOCKED" ? [] : [{axis, state: limit.state, min: limit.min * IK_RAD, max: limit.max * IK_RAD}];
+    });
+  }
+  function projectRotationVariable(variable, q, seed) {
+    finite(q, "rotation angle");
+    return variable.state === "FREE" ? ikNearestAngle(q, seed) : projectHingeAngle(q, seed, variable.min, variable.max);
+  }
+  function projectSphericalAngles(joint, values, seed = [0, 0, 0]) {
+    vector(Array.from(values), "spherical angles");
+    const result = [0, 0, 0];
+    for (const variable of ikRotationVariables(joint))
+      result[variable.axis] = projectRotationVariable(variable, values[variable.axis], seed[variable.axis]);
+    return result;
+  }
+  function sphericalLocalRotation(bind, joint, values, out = [0, 0, 0, 1]) {
+    // rotationZYX: Rz(z) Ry(y) Rx(x); LOCKED coordinates are always zero.
+    const states = ikJointDofStates(joint), x = states[0] === "LOCKED" ? 0 : values[0] / 2,
+      y = states[1] === "LOCKED" ? 0 : values[1] / 2, z = states[2] === "LOCKED" ? 0 : values[2] / 2,
+      sx = Math.sin(x), sy = Math.sin(y), sz = Math.sin(z), cx = Math.cos(x), cy = Math.cos(y), cz = Math.cos(z),
+      frame = joint.frame_orientation;
+    ikQuatMultiply(bind, frame, out);
+    ikQuatMultiply(out, [sx * cy * cz - cx * sy * sz, cx * sy * cz + sx * cy * sz, cx * cy * sz - sx * sy * cz, cx * cy * cz + sx * sy * sz], out);
+    ikQuatMultiply(out, [-frame[0], -frame[1], -frame[2], frame[3]], out);
+    const n = Math.hypot(...out); for (let i = 0; i < 4; i++) out[i] /= n; return out;
+  }
+  function extractSphericalAngles(bind, joint, local, seed = [0, 0, 0]) {
+    const n = Math.hypot(...local);
+    if (!Number.isFinite(n) || n <= 1e-6) throw Error("localRotation must be finite and normalizable");
+    const reference = seed?.length === 3 && seed.every(Number.isFinite) ? seed : [0, 0, 0], frame = joint.frame_orientation, r = [0, 0, 0, 1];
+    ikQuatMultiply(ikQuatInverse(frame, r), [-bind[0], -bind[1], -bind[2], bind[3]], r);
+    ikQuatMultiply(r, local.map(v => v / n), r); ikQuatMultiply(r, frame, r);
+    const [x, y, z, w] = r, norm = dot(r, r), m00 = 1 - 2 * (y * y + z * z) / norm,
+      m10 = 2 * (x * y + w * z) / norm, sinY = Math.max(-1, Math.min(1, 2 * (w * y - z * x) / norm)),
+      cosY = Math.hypot(m00, m10), pitch = Math.atan2(sinY, cosY);
+    let branches;
+    if (cosY <= 1e-6) {
+      const coupled = Math.atan2(-2 * (x * y - w * z) / norm, 1 - 2 * (x * x + z * z) / norm), sign = sinY >= 0 ? 1 : -1,
+        low = projectSphericalAngles(joint, [-Math.PI, -Math.PI, -Math.PI], reference), high = projectSphericalAngles(joint, [Math.PI, Math.PI, Math.PI], reference);
+      branches = [reference[0], 0, low[0], high[0], sign * (reference[2] - coupled), sign * (low[2] - coupled), sign * (high[2] - coupled)]
+        .map(roll => [roll, pitch, coupled + sign * roll]);
+    } else {
+      const roll = Math.atan2(2 * (w * x + y * z) / norm, 1 - 2 * (x * x + y * y) / norm), yaw = Math.atan2(m10, m00);
+      branches = [[roll, pitch, yaw], [roll + Math.PI, Math.PI - pitch, yaw + Math.PI]];
+    }
+    let best, bestError = Infinity, bestDistance = Infinity;
+    for (const branch of branches) {
+      const equivalent = branch.map((v, i) => ikNearestAngle(v, reference[i])), projected = projectSphericalAngles(joint, equivalent, reference),
+        desired = sphericalLocalRotation(bind, joint, projected), error = Math.min(...[1, -1].map(sign => local.reduce((sum, v, i) => sum + (v / n - sign * desired[i]) ** 2, 0))),
+        distance = projected.reduce((sum, v, i) => sum + (v - reference[i]) ** 2, 0);
+      if (error < bestError - 1e-10 || (Math.abs(error - bestError) <= 1e-10 && distance < bestDistance)) {
+        best = equivalent; bestError = error; bestDistance = distance;
+      }
+    }
+    return best;
+  }
   // Pure DlsChainKinematics / DlsSolver port. All geometry is block/radian;
   // iteration buffers are retained by the runtime, never allocated inside FK/line search.
   function createDlsRuntime(chain, locals, rootParent = identityPose(), effectorRelative = identityPose()) {
-    const n = chain.links.length, buffer = size => new Float64Array(size),
+    chain = ikPreviewChain(chain);
+    const reject = ikPreviewRejectReason({chains: [chain]}); if (reject) throw Error(reject);
+    // Joint slices expand in chain order, then X/Y/Z, omitting LOCKED axes.
+    const jointCount = chain.links.length, jointOffsets = [0], variables = [],
+      layout = chain.links.map(j => ikRotationVariables(j).map(v => v.axis).join(",")).join(":");
+    chain.links.forEach(joint => {
+      const active = ikRotationVariables(joint); variables.push(...active); jointOffsets.push(variables.length);
+    });
+    const n = variables.length, buffer = size => new Float64Array(size),
       sample = () => ({position: buffer(3), orientation: buffer(4), pivots: Array.from({length: n}, () => buffer(3)), axes: Array.from({length: n}, () => buffer(3))}),
       a = sample(), b = sample(), angles = buffer(n), trial = buffer(n), delta = buffer(n),
       normal = buffer(n * n), lower = buffer(n * n), gradient = buffer(n), y = buffer(n),
       row = buffer(n), error = buffer(6), p = buffer(3), q = buffer(4), localQ = buffer(4), tempQ = buffer(4), temp = buffer(3),
-      localAxes = Array.from({length: n}, () => buffer(3)), binds = locals.map(l => l.orientation.slice());
+      localAxes = Array.from({length: jointCount}, () => buffer(3)), binds = locals.map(l => l.orientation.slice()),
+      dense = buffer(3), parentFrame = buffer(4);
     let lastValid = null, current = a, probe = b;
     const offset = identityPose();
     function configure(next) {
+      next = ikPreviewChain(next);
+      if (next.links.map(j => ikRotationVariables(j).map(v => v.axis).join(",")).join(":") !== layout)
+        throw Error("rotation DOF layout changed; recreate runtime");
       chain = next;
       offset.position = next.effector_offset.position.map(v => v / IK_PIXELS_PER_BLOCK);
       offset.orientation = next.effector_offset.orientation;
-      for (let i = 0; i < n; i++) ikQuatRotate(next.links[i].frame_orientation, next.links[i].axis, localAxes[i]);
+      for (let i = 0; i < jointCount; i++) {
+        const active = ikRotationVariables(next.links[i]);
+        for (let k = 0; k < active.length; k++) variables[jointOffsets[i] + k] = active[k];
+        if (active.length === 1) ikQuatRotate(next.links[i].frame_orientation, next.links[i].axis, localAxes[i]);
+      }
     }
     configure(chain);
     function evaluate(values, out = a) {
       p.set(rootParent.position); q.set(rootParent.orientation);
       let scale = rootParent.scale ?? 1;
-      for (let i = 0; i < n; i++) {
-        const l = locals[i], j = chain.links[i], frame = j.frame_orientation, s = Math.sin(values[i] / 2);
+      for (let i = 0; i < jointCount; i++) {
+        const l = locals[i], j = chain.links[i], frame = j.frame_orientation, begin = jointOffsets[i], end = jointOffsets[i + 1];
         temp[0] = l.position[0] * scale; temp[1] = l.position[1] * scale; temp[2] = l.position[2] * scale;
         ikQuatRotate(q, temp, temp); for (let k = 0; k < 3; k++) p[k] += temp[k];
         ikQuatMultiply(binds[i], frame, localQ);
-        tempQ[0] = j.axis[0] * s; tempQ[1] = j.axis[1] * s; tempQ[2] = j.axis[2] * s; tempQ[3] = Math.cos(values[i] / 2);
+        if (end - begin === 1) {
+          const s = Math.sin(values[begin] / 2);
+          tempQ[0] = j.axis[0] * s; tempQ[1] = j.axis[1] * s; tempQ[2] = j.axis[2] * s; tempQ[3] = Math.cos(values[begin] / 2);
+        } else {
+          dense.fill(0); for (let k = begin; k < end; k++) dense[variables[k].axis] = values[k];
+          ikQuatMultiply(q, localQ, parentFrame);
+          const sx = Math.sin(dense[0] / 2), sy = Math.sin(dense[1] / 2), sz = Math.sin(dense[2] / 2),
+            cx = Math.cos(dense[0] / 2), cy = Math.cos(dense[1] / 2), cz = Math.cos(dense[2] / 2);
+          tempQ[0] = sx * cy * cz - cx * sy * sz; tempQ[1] = cx * sy * cz + sx * cy * sz;
+          tempQ[2] = cx * cy * sz - sx * sy * cz; tempQ[3] = cx * cy * cz + sx * sy * sz;
+        }
         ikQuatMultiply(localQ, tempQ, localQ); ikQuatInverse(frame, tempQ); ikQuatMultiply(localQ, tempQ, localQ);
         ikQuatMultiply(q, localQ, q);
         const normQ = Math.hypot(q[0], q[1], q[2], q[3]); for (let k = 0; k < 4; k++) q[k] /= normQ;
-        scale *= l.scale ?? 1; out.pivots[i].set(p); ikQuatRotate(q, localAxes[i], out.axes[i]);
+        scale *= l.scale ?? 1;
+        for (let k = begin; k < end; k++) {
+          out.pivots[k].set(p);
+          if (end - begin === 1) ikQuatRotate(q, localAxes[i], out.axes[k]);
+          else {
+            const axis = variables[k].axis, sy = Math.sin(dense[1]), cy = Math.cos(dense[1]), sz = Math.sin(dense[2]), cz = Math.cos(dense[2]);
+            // Spatial ZYX derivatives: A Rz Ry X, A Rz Y, A Z.
+            temp[0] = axis === 0 ? cz * cy : axis === 1 ? -sz : 0;
+            temp[1] = axis === 0 ? sz * cy : axis === 1 ? cz : 0;
+            temp[2] = axis === 0 ? -sy : axis === 1 ? 0 : 1;
+            ikQuatRotate(parentFrame, temp, out.axes[k]);
+            const normAxis = Math.hypot(out.axes[k][0], out.axes[k][1], out.axes[k][2]); for (let c = 0; c < 3; c++) out.axes[k][c] /= normAxis;
+          }
+        }
       }
       for (const pose of [effectorRelative, offset]) {
         for (let k = 0; k < 3; k++) temp[k] = pose.position[k] * scale;
@@ -147,14 +250,46 @@
       }
       return [Math.sqrt(ep), Math.sqrt(er)];
     }
-    function solve(goal, target, seed = locals.map((l, i) => extractHingeAngle(binds[i], chain.links[i], l.orientation, 0))) {
+    function extractSeed(localRotations = locals.map(l => l.orientation), reference = Array(n).fill(0)) {
+      const seed = [];
+      for (let i = 0; i < jointCount; i++) {
+        const begin = jointOffsets[i], end = jointOffsets[i + 1], joint = chain.links[i];
+        if (end - begin === 1) seed.push(extractHingeAngle(binds[i], joint, localRotations[i], reference[begin]));
+        else {
+          const denseSeed = [0, 0, 0]; for (let k = begin; k < end; k++) denseSeed[variables[k].axis] = reference[k];
+          const extracted = projectSphericalAngles(joint, extractSphericalAngles(binds[i], joint, localRotations[i], denseSeed), denseSeed);
+          for (let k = begin; k < end; k++) seed.push(extracted[variables[k].axis]);
+        }
+      }
+      return seed;
+    }
+    function localRotation(joint, values, out) {
+      const begin = jointOffsets[joint], end = jointOffsets[joint + 1];
+      if (end - begin === 1) return hingeLocalRotation(binds[joint], chain.links[joint], values[begin], out);
+      const xyz = [0, 0, 0]; for (let k = begin; k < end; k++) xyz[variables[k].axis] = values[k];
+      return sphericalLocalRotation(binds[joint], chain.links[joint], xyz, out);
+    }
+    function maxRotationIncrement(values) {
+      let largest = 0;
+      for (let i = 0; i < jointCount; i++) {
+        const begin = jointOffsets[i], end = jointOffsets[i + 1];
+        let size = Math.abs(values[begin]);
+        if (end - begin > 1) { let squared = 0; for (let k = begin; k < end; k++) squared += values[k] * values[k]; size = Math.sqrt(squared); }
+        largest = Math.max(largest, size);
+      }
+      return largest;
+    }
+    function solve(goal, target, seed = extractSeed()) {
       const settings = chain.solver, characteristic = settings.characteristic_length / IK_PIXELS_PER_BLOCK,
         positionTolerance = settings.position_tolerance / IK_PIXELS_PER_BLOCK, orientationTolerance = settings.orientation_tolerance * IK_RAD,
         translationStep = settings.max_translation_step / IK_PIXELS_PER_BLOCK, rotationStep = settings.max_rotation_step * IK_RAD,
         scales = settings.variable_scales, positionActive = target.weights.position > 0 && IK_MASK.slice(0, 3).some(k => target.mask[k]);
       const satisfied = r => r[0] <= positionTolerance && r[1] <= orientationTolerance,
         weighted = r => target.weights.position * r[0] ** 2 + target.weights.orientation * (characteristic * r[1]) ** 2;
-      for (let i = 0; i < n; i++) angles[i] = projectHingeAngle(settings.seed_strategy === "bind" ? 0 : seed[i], 0, chain.links[i].min * IK_RAD, chain.links[i].max * IK_RAD);
+      if (seed.length !== n) throw Error(`seed length must equal rotation DOF count (${n})`);
+      if (scales.length !== n) throw Error(`variable_scales length must equal rotation DOF count (${n})`);
+      scales.forEach((v, i) => finite(v, `variable_scales[${i}]`, Number.MIN_VALUE));
+      for (let i = 0; i < n; i++) angles[i] = projectRotationVariable(variables[i], settings.seed_strategy === "bind" ? 0 : seed[i], 0);
       let work = 1, iterations = 0, status = "STALLED";
       evaluate(angles, current); let r = residual(current, goal, target);
       if (satisfied(r)) status = "SATISFIED";
@@ -183,7 +318,8 @@
         if (singular) break;
         for (let i = 0; i < n; i++) { let sum = gradient[i]; for (let k = 0; k < i; k++) sum -= lower[i * n + k] * y[k]; y[i] = sum / lower[i * n + i]; }
         for (let i = n - 1; i >= 0; i--) { let sum = y[i]; for (let k = i + 1; k < n; k++) sum -= lower[k * n + i] * delta[k]; delta[i] = sum / lower[i * n + i]; }
-        let largest = 0; for (let i = 0; i < n; i++) { delta[i] *= scales[i]; largest = Math.max(largest, Math.abs(delta[i])); }
+        for (let i = 0; i < n; i++) delta[i] *= scales[i];
+        const largest = maxRotationIncrement(delta);
         let factor = largest > rotationStep ? rotationStep / largest : 1; temp.fill(0);
         if (positionActive && translationStep > 0) {
           for (let i = 0; i < n; i++) { const axis = current.axes[i], pivot = current.pivots[i], x = current.position[0] - pivot[0], Y = current.position[1] - pivot[1], z = current.position[2] - pivot[2];
@@ -198,7 +334,7 @@
             let step = 0; for (let i = 0; i < n; i++) { delta[i] *= .5; step = Math.max(step, Math.abs(delta[i])); }
             if (step < 1e-9) break;
           }
-          for (let i = 0; i < n; i++) trial[i] = projectHingeAngle(angles[i] + delta[i], angles[i], chain.links[i].min * IK_RAD, chain.links[i].max * IK_RAD);
+          for (let i = 0; i < n; i++) trial[i] = projectRotationVariable(variables[i], angles[i] + delta[i], angles[i]);
           if (work + 1 > settings.total_step_budget) { status = "BUDGET_EXHAUSTED"; break; }
           work++; evaluate(trial, probe);
           if (positionActive && translationStep > 0 && Math.hypot(probe.position[0] - current.position[0], probe.position[1] - current.position[1], probe.position[2] - current.position[2]) > translationStep * 1.0001) continue;
@@ -213,7 +349,7 @@
       if (status === "SATISFIED") lastValid = Array.from(angles);
       return {status, angles: lastValid?.slice() ?? null, candidate: Array.from(angles), positionResidual: r[0], orientationResidual: r[1], iterations, workUnits: work, position: Array.from(current.position), orientation: Array.from(current.orientation)};
     }
-    return {configure, evaluate, solve, locals, rootParent, effectorRelative, get lastValid() { return lastValid; }};
+    return {configure, evaluate, solve, extractSeed, localRotation, maxRotationIncrement, dofCount: n, locals, rootParent, effectorRelative, get lastValid() { return lastValid; }};
   }
   function identifier(value, path) {
     if (typeof value !== "string" || !value.trim()) throw Error(`${path}: nonempty identifier required`);
@@ -263,8 +399,8 @@
     }
     throw Error(`${path}.root: UUID ${baseId} must be an ancestor of tip ${tipId}`);
   }
-  // Chain length is authored data: the game side accepts up to 32 hinges
-  // (DlsSolverProvider.MAX_HINGES) and needs one variable scale per hinge.
+  // Chain length is authored data: up to 32 rotation joints, with one
+  // variable scale per active DOF (up to three per joint).
   const IK_MAX_HINGES = 32;
   const IK_DOF_AXES = ["x", "y", "z"];
   const IK_SUPPORTED_TYPES = ["HINGE", "FIXED", "FREE_ROTATION"];
@@ -450,19 +586,16 @@
     for (const chain of asset.chains) for (const [index, joint] of chain.links.entries()) {
       const path = `ik.asset.chains.${chain.id}.links[${index}] (${joint.role})`;
       if (!joint.dof) {
-        if (joint.type === "HINGE") continue;
+        if (joint.type === "HINGE" || joint.type === "FREE_ROTATION") continue;
         if (joint.type === "FIXED") return `${path}: 三轴旋转均 LOCKED（FIXED），不参与求解`;
-        return `${path}: 多轴球关节（${joint.type}）尚未支持预览，P2 前只解单轴 HINGE`;
+        return `${path}: 不支持的关节类型 ${joint.type}`;
       }
       if (joint.dof.translation) return `${path}: translation DOF 尚未支持预览`;
       const rotation = joint.dof.rotation;
       const active = rotation
-        ? IK_DOF_AXES.map(key => ({ key, axis: rotation[key] })).filter(entry => entry.axis?.state !== "LOCKED")
+        ? IK_DOF_AXES.map(key => ({ key, axis: rotation[key] })).filter(entry => entry.axis && entry.axis.state !== "LOCKED")
         : [];
       if (!active.length) return `${path}: 三轴旋转均 LOCKED（FIXED），不参与求解`;
-      if (active.length > 1) return `${path}: 多轴球关节（SPHERICAL）尚未支持预览，P2 前只解单轴 HINGE`;
-      if (active[0].axis.state !== "LIMITED")
-        return `${path}: 单轴 ${active[0].axis.state} 旋转尚未支持预览`;
     }
     return null;
   }
@@ -472,7 +605,7 @@
     for (const joint of next.links) {
       if (!joint.dof) continue;
       const rotation = joint.dof.rotation;
-      if (rotation) {
+      if (rotation && ikRotationDofCount(joint) === 1) {
         const index = IK_DOF_AXES.findIndex(key => rotation[key]?.state !== "LOCKED");
         if (index >= 0) {
           const axis = rotation[IK_DOF_AXES[index]], vector = [0, 0, 0];
@@ -483,7 +616,6 @@
             joint.reference_direction = index === 0 ? [0, 1, 0] : [1, 0, 0];
         }
       }
-      delete joint.dof;
     }
     return next;
   }
@@ -1498,6 +1630,7 @@
     ikPreviewRejectReason, ikPreviewChain,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
     IK_PIXELS_PER_BLOCK, projectHingeAngle, hingeLocalRotation, extractHingeAngle, createDlsRuntime,
+    projectSphericalAngles, sphericalLocalRotation, extractSphericalAngles,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (typeof Plugin === "undefined") return;
@@ -5015,7 +5148,8 @@
           tip = groups.get(ik.role_bindings[effective.effector_role])?.mesh,
           target = ik.asset.targets.find(t => t.id === effective.target_id), goalObject = groups.get(ik.role_bindings[target.source_role])?.mesh;
         if (!tip || !goalObject || links.some(g => !g?.mesh)) { preview.validationError = "IK role 绑定的 Group 已不存在"; continue; }
-        const key = links.map(g => g.uuid).join(":") + ":" + ik.role_bindings[effective.effector_role];
+        const key = links.map(g => g.uuid).join(":") + ":" + ik.role_bindings[effective.effector_role] +
+          ":" + effective.links.map(j => ikRotationVariables(j).map(v => v.axis).join(",")).join(":");
         let entry = runtimes.get(effective.id);
         if (!entry || entry.key !== key) {
           const locals = links.map(g => ({position: g.mesh.position.toArray().map(v => v / IK_PIXELS_PER_BLOCK), orientation: bindRotations.get(g.uuid).slice(), scale: g.mesh.scale.x}));
@@ -5030,19 +5164,22 @@
           relativeQ = new THREE.Quaternion(), relativeScale = new THREE.Vector3();
         relative.decompose(relativeP, relativeQ, relativeScale);
         Object.assign(runtime.effectorRelative, {position: relativeP.multiplyScalar(1 / IK_PIXELS_PER_BLOCK).toArray(), orientation: relativeQ.toArray(), scale: relativeScale.x});
-        const seeds = links.map((g, i) => {
+        const inputs = links.map((g, i) => {
           const obj = g.mesh, local = runtime.locals[i];
           local.position = obj.position.toArray().map(v => v / IK_PIXELS_PER_BLOCK); local.orientation = obj.quaternion.toArray(); local.scale = obj.scale.x;
           const input = obj.quaternion.clone(); if (entry.corrections) input.multiply(entry.corrections[i]);
-          return extractHingeAngle(bindRotations.get(g.uuid), effective.links[i], input.toArray(), 0);
+          return input.toArray();
         });
+        // Keep single-axis zero-seed extraction unchanged; spherical seeds retain their Euler branch.
+        const reference = effective.links.some(j => ikRotationDofCount(j) > 1) ? runtime.lastValid ?? undefined : undefined;
+        const seeds = runtime.extractSeed(inputs, reference);
         const goal = worldPose(goalObject), offsetQ = new THREE.Quaternion().fromArray(target.source_offset.orientation),
           offsetP = new THREE.Vector3().fromArray(target.source_offset.position).multiplyScalar(goal.scale / IK_PIXELS_PER_BLOCK).applyQuaternion(new THREE.Quaternion().fromArray(goal.orientation));
         goal.position = new THREE.Vector3().fromArray(goal.position).add(offsetP).toArray();
         goal.orientation = new THREE.Quaternion().fromArray(goal.orientation).multiply(offsetQ).toArray();
         const geometryError = links.some(g => ![g.mesh.scale.x, g.mesh.scale.y, g.mesh.scale.z].every(v => Number.isFinite(v) && v > 0) ||
           Math.abs(g.mesh.scale.x - g.mesh.scale.y) > 1e-4 || Math.abs(g.mesh.scale.x - g.mesh.scale.z) > 1e-4)
-          ? "HINGE local 必须使用有限正统一 scale" : "";
+          ? "IK local 必须使用有限正统一 scale" : "";
         let result;
         try {
           if (preview.validationError || geometryError) result = {...diagnostics.get(effective.id), status: "INVALID_INPUT", angles: runtime.lastValid, message: geometryError};
@@ -5053,7 +5190,7 @@
         if (result.angles) {
           // COMPOSE: base * inverse(base) * desired. Store only committed corrections.
           const corrections = links.map((g, i) => {
-            const desired = new THREE.Quaternion().fromArray(hingeLocalRotation(bindRotations.get(g.uuid), effective.links[i], result.angles[i]));
+            const desired = new THREE.Quaternion().fromArray(runtime.localRotation(i, result.angles));
             const correction = g.mesh.quaternion.clone().invert().multiply(desired);
             g.mesh.quaternion.multiply(correction); g.mesh.updateMatrixWorld(true); return correction;
           });

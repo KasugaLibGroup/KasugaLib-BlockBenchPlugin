@@ -870,13 +870,16 @@ test("imported multi-axis and translation dof assets restore panel state and rou
   assert.deepEqual(copy(fresh.api.capture()), captured);
 });
 
-test("preview rejection names multi-axis spherical, translation and FIXED before solving", () => {
+test("preview accepts spherical and single FREE DOF but rejects translation and FIXED", () => {
   const f = fixture(), sphere = copy(f.ik.asset), link = sphere.chains[0].links[0];
   delete link.min; delete link.max; delete link.axis; delete link.reference_direction;
   link.type = "FREE_ROTATION";
   link.dof = { rotation: { x: FREE, y: LIMITED(-30, 45), z: { state: "LOCKED" } } };
   sphere.chains[0].solver.variable_scales = [1, 1, 1, 1, 1, 1, 1];
-  assert.match(core.ikPreviewRejectReason(sphere), /SPHERICAL.*P2|多轴球关节/);
+  assert.equal(core.ikPreviewRejectReason(sphere), null);
+  assert.deepEqual(core.ikPreviewChain(sphere.chains[0]).links[0].dof, link.dof);
+  const preset = copy(sphere); delete preset.chains[0].links[0].dof;
+  assert.equal(core.ikPreviewRejectReason(preset), null);
   const translated = copy(sphere);
   translated.chains[0].links[0].dof = {
     rotation: { x: LIMITED(-30, 45), y: LOCKED, z: LOCKED },
@@ -897,5 +900,7 @@ test("preview rejection names multi-axis spherical, translation and FIXED before
   const mapped = core.ikPreviewChain(chain).links[0];
   assert.deepEqual(copy(mapped.axis), [0, 1, 0]);
   assert.equal(mapped.min, -30); assert.equal(mapped.max, 60);
-  assert.equal("dof" in mapped, false);
+  assert.deepEqual(mapped.dof, chain.links[0].dof);
+  singleLink.dof.rotation.y = FREE;
+  assert.equal(core.ikPreviewRejectReason(single), null);
 });
