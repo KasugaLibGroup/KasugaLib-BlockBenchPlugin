@@ -196,12 +196,62 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
           : "tip";
       if (fixtureRoot && filename.startsWith("qj")) {
         await page.locator('[data-section="advanced"] > summary').click();
-        await page.locator('[data-action="rod-controls"]').click();
+        assert.equal(
+          await page.locator('[data-action="rod-controls"]').isDisabled(),
+          true,
+          "legacy rod-controls creation button must be disabled",
+        );
+        // Seed an existing legacy rod rig directly: only editing is supported now.
+        await page.evaluate((rodName) => {
+          const rod = Group.all.find((g) => g.name === rodName);
+          const points = [];
+          rod.forEachChild((node) => {
+            if (node instanceof Cube) points.push(node.from, node.to);
+            else if (node.vertices) {
+              const rotation = new THREE.Euler(
+                ...node.rotation.map((v) => (v * Math.PI) / 180),
+                "ZYX",
+              );
+              for (const point of Object.values(node.vertices))
+                points.push(
+                  new THREE.Vector3()
+                    .fromArray(point)
+                    .applyEuler(rotation)
+                    .add(new THREE.Vector3().fromArray(node.origin))
+                    .toArray(),
+                );
+            }
+          });
+          const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+          const tipPosition = points.reduce(
+            (best, p) => (dist(p, rod.origin) > dist(best, rod.origin) ? p : best),
+            rod.origin,
+          );
+          const unique = (base) => {
+            let name = base, i = 2;
+            while (Group.all.some((g) => g.name === name)) name = `${base}_${i++}`;
+            return name;
+          };
+          const tip = new Group({ name: unique(`${rod.name}_杆端`), origin: tipPosition.slice() }).addTo(rod).init();
+          const target = new Group({ name: unique(`${rod.name}_IK目标`), origin: tipPosition.slice() }).init();
+          tip.kasuga_components = {
+            ik: {
+              target: target.uuid,
+              links: [{ bone: rod.uuid }],
+              iterations: 64,
+              tolerance: 0.01,
+              max_step: 45,
+            },
+          };
+          tip.select();
+          updateSelection();
+          KasugaModelComponents.refreshConfig(true);
+        }, rod);
         await page.waitForTimeout(350);
         const created = await page.evaluate((rod) => {
           const tip = Group.all.find((g) => g.name === `${rod}_杆端`),
             goal = Group.all.find((g) => g.name === `${rod}_IK目标`);
-          if (!tip || !goal) throw Error("Rod helper creation failed");
+          if (!tip || !goal) throw Error("Rod helper setup failed");
           // For QJ the other eccentric-rod pin is represented by the exported mesh's own pivot.
           if (rod === "pianxingan") {
             const pin = Group.all

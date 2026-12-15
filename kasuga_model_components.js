@@ -1530,6 +1530,8 @@
       collision_group: 0,
       non_collision_mask: 0,
     };
+  const LEGACY_IK_CREATE_REASON =
+    "legacy IK 创建已停用，请使用 lib IK；已有 components.ik 仍可编辑、拖动和预览";
   function applyComponentBatch(data, boneIds, mode, change) {
     const result = clone(data),
       ids = new Set(boneIds || []),
@@ -1592,6 +1594,15 @@
       } else if (mode === "ik") {
         if (fields.enabled && values.enabled === false) {
           delete bone.components.ik;
+          continue;
+        }
+        if (!bone.components.ik) {
+          if (
+            componentFields.some(
+              (key) => key !== "enabled" || values.enabled !== false,
+            )
+          )
+            throw Error(LEGACY_IK_CREATE_REASON);
           continue;
         }
         if (
@@ -2225,6 +2236,11 @@
     );
     if (id) node.dataset.action = id;
     parent.append(node);
+    return node;
+  }
+  function disableLegacyIkCreation(node) {
+    node.disabled = true;
+    node.title = LEGACY_IK_CREATE_REASON;
     return node;
   }
   function panelGuard(fn) {
@@ -3835,8 +3851,9 @@
     if (configMode === "ik") {
       const hasIk = bones.length === 1 && bones[0].kasuga_components?.ik;
       if (!hasIk)
-        button("一键创建 IK 目标", createIkTarget, quick, "create-ik").disabled =
-          bones.length !== 1 || !(bones[0]?.parent instanceof Group);
+        disableLegacyIkCreation(
+          button("一键创建 IK 目标", createIkTarget, quick, "create-ik"),
+        );
       else
         button(
           "移动 IK 目标",
@@ -3850,7 +3867,7 @@
       root.append(quick);
       root.append(element("p", { className: "kasuga-hint" },
         hasIk ? "拖动彩色箭头移动目标，再点预览查看骨骼跟随。"
-          : "先选有父级的末端骨骼，自动建立独立目标与祖先链。刚性连杆工具在高级设置中。"));
+          : "legacy IK 创建已停用，请使用 lib IK。已有 components.ik 的骨骼仍可编辑、拖动和预览。"));
     } else {
       button(
         "一键启用物理",
@@ -3906,18 +3923,27 @@
     advanced.ontoggle = () => { advancedOpen[mode] = advanced.open; };
     if (configMode === "ik") {
       const helpers = element("div", { className: "kasuga-row" });
-      button(
-        "为连杆创建 IK 控制点",
-        createRodControls,
-        helpers,
-        "rod-controls",
+      disableLegacyIkCreation(
+        button(
+          "为连杆创建 IK 控制点",
+          createRodControls,
+          helpers,
+          "rod-controls",
+        ),
       );
       advanced.append(helpers);
-      button("菱形闭环约束…", editDiamonds, advanced, "diamonds");
+      disableLegacyIkCreation(
+        button("菱形闭环约束…", editDiamonds, advanced, "diamonds"),
+      );
     }
     const basicFields = configMode === "ik"
       ? ["target", "root"]
       : ["shape", "size", "mass", "angular_damping"];
+    const hasExistingLegacyIk = bones.some((bone) => bone.kasuga_components?.ik),
+      legacyIkFields = new Set([
+        "target_position", "enabled", "target", "root", "iterations",
+        "tolerance", "max_step", "minimum", "maximum",
+      ]);
     const updatePending = () => {
       const count = Object.values(panelState.fields).filter(Boolean).length;
       const applyButton = root.querySelector('[data-action="apply"]');
@@ -3991,6 +4017,12 @@
         input.onchange = input.oninput = () =>
           mark(type === "boolean" ? input.checked : input.valueAsNumber);
         row.append(input);
+      }
+      if (configMode === "ik" && !hasExistingLegacyIk && legacyIkFields.has(key)) {
+        row.classList.add("is-disabled");
+        row.title = LEGACY_IK_CREATE_REASON;
+        for (const control of row.querySelectorAll("input, select, button"))
+          control.disabled = true;
       }
       (basicFields.includes(key) ? root : advanced).append(row);
     }

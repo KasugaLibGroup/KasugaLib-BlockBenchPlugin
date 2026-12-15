@@ -13,7 +13,7 @@ const duration = (file) => Number(run("ffprobe", ["-v", "error", "-show_entries"
 const steps = [
   ["01 · 打开演示工程", "安装插件后，打开演示工程。接下来只做三件事：创建 IK 目标，调整物理，再预览粒子。常用选项直接显示，高级参数默认收起。"],
   ["02 · 选择末端骨骼", "先在右侧大纲选择 tip，也就是骨骼链的末端。再切到 IK 配置模式。水滴的钝端是根部，尖端表示骨骼朝向。"],
-  ["03 · 一键创建 IK", "点击一键创建 IK 目标。插件会建立独立控制点，并自动关联父级骨骼链。不需要手动创建空组，也不用输入骨骼编号。"],
+  ["03 · 旧版 IK 数据仍可编辑", "界面已停用新建旧版 components.ik 的入口，请改用 lib IK。这个旧工程已有 IK 数据，仍可拖动目标并预览。"],
   ["04 · 拖动目标并预览", "拖动彩色箭头移动目标，然后点击开始预览。模型会转动骨骼去靠近目标。目标超出杆长时，固定长度的骨骼不会自动伸长。"],
   ["05 · 一键启用物理", "停止预览，选择 tail，切到物理配置。点击一键启用物理，先保留默认胶囊碰撞体，再调整质量和尺寸。"],
   ["06 · 修改后直接预览", "把质量改成二，角阻尼改成零点三五。直接点应用并预览，就能保存修改并查看摆动。单根骨骼不需要额外勾选每个参数。"],
@@ -129,10 +129,34 @@ const steps = [
       await click(page.locator('#mode_selector li').filter({ hasText: 'IK 配置模式' }));
     });
     await chapter(2, async () => {
-      const count = await page.evaluate(() => Group.all.length);
-      await click(action("create-ik"));
-      assert.equal(await page.evaluate(() => Group.all.length), count + 1);
-      assert.equal(await page.evaluate(() => Group.all.find((g) => g.name === "tip").kasuga_components.ik.links.length), 2);
+      // The legacy creation button is disabled now; seed existing legacy IK for the
+      // rest of the walkthrough (editing, dragging and previewing old data).
+      const seeded = await page.evaluate(() => {
+        const button = document.querySelector('#panel_kasuga_components [data-action="create-ik"]');
+        if (!button?.disabled) throw Error("legacy create-ik button must be disabled");
+        const end = Group.all.find((g) => g.name === "tip");
+        const target = new Group({
+          name: "tip_IK目标",
+          origin: end.mesh.getWorldPosition(new THREE.Vector3()).toArray(),
+        }).init();
+        end.kasuga_components = {
+          ...end.kasuga_components,
+          ik: {
+            target: target.uuid,
+            links: [
+              { bone: Group.all.find((g) => g.name === "base").uuid },
+              { bone: Group.all.find((g) => g.name === "mid").uuid },
+            ],
+            iterations: 64,
+            tolerance: 0.01,
+            max_step: 45,
+          },
+        };
+        Canvas.updateAll();
+        KasugaModelComponents.refreshConfig(true);
+        return { links: end.kasuga_components.ik.links.length };
+      });
+      assert.equal(seeded.links, 2);
     });
     await chapter(3, async () => {
       const dragAxis = async (axis, dx, dy) => {

@@ -401,22 +401,39 @@ const assert = require("node:assert/strict");
       check(!panel.node.querySelector('[data-section="advanced"]').open, "advanced settings should start folded");
       Canvas.scene.updateMatrixWorld(true);
       const expectedTarget = quickEnd.mesh.getWorldPosition(new THREE.Vector3());
-      panel.node.querySelector('[data-action="create-ik"]').click();
-      const quickIk = quickEnd.kasuga_components.ik,
-        targetId = quickIk?.target,
-        quickTarget = Group.all.find((g) => g.uuid === targetId);
-      check(quickTarget && quickTarget.parent === "root", "quick IK target must be independent");
-      check(quickIk.links.map((l) => l.bone).join() === [quickRoot.uuid, quickMid.uuid].join(), "quick IK chain order");
+      const createIkButton = panel.node.querySelector('[data-action="create-ik"]');
+      check(createIkButton.disabled, "legacy IK create button must be disabled");
+      check(/legacy IK/.test(createIkButton.title), "legacy IK create button must explain why it is disabled");
+      const advancedSection = panel.node.querySelector('[data-section="advanced"]');
+      advancedSection.open = true;
+      for (const id of ["rod-controls", "diamonds"]) {
+        const legacyButton = panel.node.querySelector(`[data-action="${id}"]`);
+        check(legacyButton.disabled, `${id} must be disabled`);
+        check(/legacy IK/.test(legacyButton.title), `${id} must explain why it is disabled`);
+      }
+      advancedSection.open = false;
+      createIkButton.click();
+      check(!quickEnd.kasuga_components.ik && !Group.all.some((g) => g.name === "quick_end_IK目标"),
+        "disabled legacy IK create button must not create data");
+      // Existing legacy components.ik remains editable, previewable and round-trips.
+      const quickTarget = new Group({ name: "quick_target", origin: expectedTarget.toArray() }).init();
+      quickEnd.kasuga_components = {
+        custom: { keep: true },
+        ik: {
+          target: quickTarget.uuid,
+          links: [{ bone: quickRoot.uuid }, { bone: quickMid.uuid }],
+          iterations: 64,
+          tolerance: 0.01,
+          max_step: 45,
+        },
+      };
       Canvas.scene.updateMatrixWorld(true);
       check(quickTarget.mesh.getWorldPosition(new THREE.Vector3()).distanceTo(expectedTarget) < 1e-6, "quick target does not match rotated endpoint");
       KasugaModelComponents.validate(KasugaModelComponents.capture());
-      Undo.undo();
-      check(!Group.all.some((g) => g.uuid === targetId) && !quickEnd.kasuga_components.ik, "quick IK undo must remove target and component together");
-      check(quickEnd.kasuga_components.custom.keep, "quick IK lost unrelated data");
-      Undo.redo();
-      check(Group.all.some((g) => g.uuid === targetId) && quickEnd.kasuga_components.ik.target === targetId, "quick IK redo lost references");
+      check(quickEnd.kasuga_components.custom.keep, "legacy IK lost unrelated data");
       quickEnd.select();
       KasugaModelComponents.enterConfigMode("ik");
+      check(panel.node.querySelector('[data-action="move-target"]'), "existing legacy IK must keep its move-target action");
       const quickIterations = panel.node.querySelector('[data-field="iterations"] input[type="number"]');
       quickIterations.value = "48";
       quickIterations.dispatchEvent(new Event("input"));
@@ -450,12 +467,16 @@ const assert = require("node:assert/strict");
         ends.push(end);
       }
       ends[0].select();ends[1].multiSelect();updateSelection();KasugaModelComponents.enterConfigMode("ik");
-      panel.node.querySelector('[data-action="diamonds"]').click();
-      check(Dialog.open?.id === "kasuga_diamonds", "diamond editor missing");
-      Dialog.open.confirm();
-      check(Project.kasuga_metadata.diamonds.length === 1, "diamond editor did not save");
-      Undo.undo();check(!Project.kasuga_metadata.diamonds?.length,"diamond undo did not restore metadata");
-      Undo.redo();check(Project.kasuga_metadata.diamonds.length === 1,"diamond redo lost metadata");
+      const diamondsButton = panel.node.querySelector('[data-action="diamonds"]');
+      check(diamondsButton.disabled, "diamonds create button must be disabled");
+      check(/legacy IK/.test(diamondsButton.title), "diamonds button must explain why it is disabled");
+      diamondsButton.click();
+      check(!Dialog.open, "disabled diamonds button must not open its dialog");
+      // Existing diamond metadata still drives preview, export and hydration.
+      Project.kasuga_metadata = {
+        ...Project.kasuga_metadata,
+        diamonds: [{ id: "closed", first: ends[0].uuid, second: ends[1].uuid, iterations: 64, tolerance: 0.01 }],
+      };
       KasugaModelComponents.startPreview();KasugaModelComponents.preview.tick(1/30);
       check(ends[0].mesh.getWorldPosition(new THREE.Vector3()).distanceTo(ends[1].mesh.getWorldPosition(new THREE.Vector3())) < 0.02, "Blockbench diamond did not close");
       const diamondSaved=Codecs.project.compile({raw:true}).kasuga_lib;
