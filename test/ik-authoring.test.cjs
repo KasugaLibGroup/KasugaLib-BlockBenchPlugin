@@ -364,11 +364,11 @@ test("authoring form commits independent role, axis, limit, offset, mask and sol
     .parentNode.querySelectorAll(tag === "select" ? ".bb-select" : tag)[0];
   const edit = (node, value) => { node.value = value; node.oninput(); };
   edit(control(row, "role"), "shoulder");
-  edit(control(row, "轴预设", "select"), "X");
   const reference = row.querySelectorAll("div").find(n => n.dataset.coordinateLabel?.startsWith("reference_direction"));
   const referenceInputs = reference.querySelectorAll(".nslide");
   edit(referenceInputs[0], "0"); edit(referenceInputs[1], "1");
   edit(control(row, "min"), "-30"); edit(control(row, "max"), "60");
+  edit(control(row, "轴预设", "select"), "X");
   edit(control(root, "阻尼"), "0.25");
   const mask = control(root, "mask.rz"); mask.checked = false; mask.oninput();
   form.onsubmit({preventDefault() {}});
@@ -702,8 +702,8 @@ function axisFields(row, axis) {
   return {
     select: state.querySelectorAll(".bb-select")[0],
     minField: limit("min"), maxField: limit("max"),
-    minInput: limit("min").querySelectorAll("input")[0],
-    maxInput: limit("max").querySelectorAll("input")[0],
+    minInput: limit("min")?.querySelectorAll("input")[0],
+    maxInput: limit("max")?.querySelectorAll("input")[0],
   };
 }
 function translationFields(row, axis) {
@@ -714,9 +714,9 @@ function translationFields(row, axis) {
   return {
     select: state.querySelectorAll(".bb-select")[0],
     minField: limit("min"), maxField: limit("max"),
-    minInput: limit("min").querySelectorAll("input")[0],
-    maxInput: limit("max").querySelectorAll("input")[0],
-    minTitle: limit("min").querySelectorAll("label")[0].title,
+    minInput: limit("min")?.querySelectorAll("input")[0],
+    maxInput: limit("max")?.querySelectorAll("input")[0],
+    minTitle: limit("min")?.querySelectorAll("label")[0].title,
   };
 }
 function presetControl(row) {
@@ -763,10 +763,12 @@ test("joint preset expands HINGE into one LIMITED axis and two LOCKED axes", () 
   const root2 = new Node("section"); h.api.renderLibIk(root2);
   const row2 = root2.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
   assert.equal(presetControl(row2).value, "hinge");
-  assert.equal(axisFields(row2, "Y").minInput.disabled, false);
-  assert.equal(axisFields(row2, "Y").maxInput.disabled, false);
-  assert.equal(axisFields(row2, "X").minInput.disabled, true);
-  assert.equal(axisFields(row2, "Z").minInput.disabled, true);
+  assert.ok(axisFields(row2, "Y").minInput);
+  assert.ok(axisFields(row2, "Y").maxInput);
+  assert.equal(axisFields(row2, "X").minField, undefined);
+  assert.equal(axisFields(row2, "X").minInput, undefined);
+  assert.equal(axisFields(row2, "Z").maxField, undefined);
+  assert.equal(axisFields(row2, "Z").maxInput, undefined);
 });
 
 test("manual axis edit flips the preset to custom and supports FREE/FIXED presets", () => {
@@ -820,13 +822,19 @@ test("joint translation controls write LIMITED pixel limits and resize variable_
   const row = jointRow(), x = translationFields(row, "X");
   assert.equal(x.select.value, "LOCKED");
   assert.deepEqual(Object.keys(x.select.data.props.options), ["LIMITED", "LOCKED"]);
-  assert.match(x.minTitle, /px/);
-  assert.equal(x.minInput.disabled, true);
+  assert.equal(x.minField, undefined);
+  assert.equal(x.minInput, undefined);
   x.select.value = "LIMITED"; x.select.oninput();
-  setValue(translationFields(row, "X").minInput, "-8");
-  setValue(translationFields(row, "X").maxInput, "24");
   root.querySelector("form").onsubmit({ preventDefault() {} });
   let captured = copy(h.api.capture()).ik, link = captured.asset.chains[0].links[0];
+  assert.deepEqual(link.dof.translation.x, { state: "LIMITED", min: -16, max: 16 });
+  const rootMin = new Node("section"); h.api.renderLibIk(rootMin);
+  const rowMin = rootMin.querySelectorAll("fieldset").find((n) => n.children[0].textContent === "1. j1");
+  assert.match(translationFields(rowMin, "X").minTitle, /px/);
+  setValue(translationFields(rowMin, "X").minInput, "-8");
+  setValue(translationFields(rowMin, "X").maxInput, "24");
+  rootMin.querySelector("form").onsubmit({ preventDefault() {} });
+  captured = copy(h.api.capture()).ik; link = captured.asset.chains[0].links[0];
   assert.deepEqual(link.dof.translation.x, { state: "LIMITED", min: -8, max: 24 });
   assert.equal(link.dof.translation.y.state, "LOCKED");
   assert.deepEqual(copy(link.dof.rotation), {
@@ -961,8 +969,9 @@ test("imported multi-axis and translation dof assets restore panel state and rou
   assert.equal(axisFields(row, "X").select.value, "LIMITED");
   assert.equal(axisFields(row, "Y").select.value, "FREE");
   assert.equal(axisFields(row, "Z").select.value, "LOCKED");
-  assert.equal(axisFields(row, "X").minInput.disabled, false);
-  assert.equal(axisFields(row, "Y").minInput.disabled, true);
+  assert.ok(axisFields(row, "X").minInput);
+  assert.equal(axisFields(row, "Y").minField, undefined);
+  assert.equal(axisFields(row, "Y").minInput, undefined);
   const marker = row.querySelectorAll("div").find((n) => n.dataset.unsupported === "translation");
   assert.ok(marker);
   assert.equal(marker.children[1].textContent, "未支持");
@@ -972,8 +981,9 @@ test("imported multi-axis and translation dof assets restore panel state and rou
   assert.deepEqual(Object.keys(freeY.select.data.props.options), ["FREE", "LIMITED", "LOCKED"]);
   assert.deepEqual(Object.keys(limitedX.select.data.props.options), ["LIMITED", "LOCKED"]);
   assert.match(limitedX.minTitle, /px/);
-  assert.equal(limitedX.minInput.disabled, false);
-  assert.equal(freeY.minInput.disabled, true);
+  assert.ok(limitedX.minInput);
+  assert.equal(freeY.minField, undefined);
+  assert.equal(freeY.minInput, undefined);
   assert.equal(translationFields(row, "Z").select.value, "LOCKED");
   setValue(axisFields(row, "X").minInput, "-15");
   root.querySelector("form").onsubmit({ preventDefault() {} });

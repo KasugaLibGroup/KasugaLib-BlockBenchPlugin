@@ -3417,24 +3417,26 @@
                   stateOptions,
                   "FREE 自由 / LIMITED 限位 / LOCKED 锁死；相对 BIND 零位，限位必须包含 0。",
                 ),
-                field(
-                  "min",
-                  axisLimit("min"),
-                  (value) => ikSetAxisLimit(joint, axisKey, "min", value),
-                  undefined,
-                  `旋转 ${letter} min / °`,
-                  !limited,
-                  `旋转 ${letter} min`,
-                ),
-                field(
-                  "max",
-                  axisLimit("max"),
-                  (value) => ikSetAxisLimit(joint, axisKey, "max", value),
-                  undefined,
-                  `旋转 ${letter} max / °`,
-                  !limited,
-                  `旋转 ${letter} max`,
-                ),
+                ...(limited ? [
+                  field(
+                    "min",
+                    axisLimit("min"),
+                    (value) => ikSetAxisLimit(joint, axisKey, "min", value),
+                    undefined,
+                    `旋转 ${letter} min / °`,
+                    false,
+                    `旋转 ${letter} min`,
+                  ),
+                  field(
+                    "max",
+                    axisLimit("max"),
+                    (value) => ikSetAxisLimit(joint, axisKey, "max", value),
+                    undefined,
+                    `旋转 ${letter} max / °`,
+                    false,
+                    `旋转 ${letter} max`,
+                  ),
+                ] : []),
               );
             });
             const translationStateOptions = {
@@ -3465,24 +3467,26 @@
                   options,
                   "LIMITED 限位 / LOCKED 锁死；相对 BIND，沿关节帧轴，单位 pixel。FREE 平移游戏侧暂不支持，故不提供。",
                 ),
-                field(
-                  "min",
-                  axisLimit("min"),
-                  (value) => ikSetTranslationLimit(joint, axisKey, "min", value),
-                  undefined,
-                  `平移 ${letter} min / px`,
-                  !limited,
-                  `平移 ${letter} min`,
-                ),
-                field(
-                  "max",
-                  axisLimit("max"),
-                  (value) => ikSetTranslationLimit(joint, axisKey, "max", value),
-                  undefined,
-                  `平移 ${letter} max / px`,
-                  !limited,
-                  `平移 ${letter} max`,
-                ),
+                ...(limited ? [
+                  field(
+                    "min",
+                    axisLimit("min"),
+                    (value) => ikSetTranslationLimit(joint, axisKey, "min", value),
+                    undefined,
+                    `平移 ${letter} min / px`,
+                    false,
+                    `平移 ${letter} min`,
+                  ),
+                  field(
+                    "max",
+                    axisLimit("max"),
+                    (value) => ikSetTranslationLimit(joint, axisKey, "max", value),
+                    undefined,
+                    `平移 ${letter} max / px`,
+                    false,
+                    `平移 ${letter} max`,
+                  ),
+                ] : []),
               );
             });
             const jointNode = roleBranch(
