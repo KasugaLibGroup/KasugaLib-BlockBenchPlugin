@@ -2755,6 +2755,7 @@
     },
   };
   let libIkVue;
+  let libIkPreviewInput = null;
   // Set in renderLibIk while the liber IK panel is mounted; used by outliner/tree sync.
   let libIkSelectionSync = null;
   // Reentrancy guard: tree click -> native outliner select must not feed back into tree sync.
@@ -4285,21 +4286,9 @@
           },
           rows,
         );
-        const heading = h("h3", "lib IK · DLS");
-        // Same native checkbox renderer as FormElement.types.checkbox/style toggle_switch.
-        const previewSwitch = h("div", {class: "dialog_bar"}, [
-          h("label", {attrs: {for: "kasuga-lib-ik-preview"}}, "IK 预览"),
-          h("input", {class: "focusable_input toggle_switch", attrs: {id: "kasuga-lib-ik-preview", type: "checkbox", disabled: !draft, "aria-label": "IK 预览"},
-            domProps: {checked: this.previewActive}, on: {change: (event) => this.act(() => {
-              try { if (event.target.checked) { if (!preview) startPreview(); } else stopPreview(); }
-              finally { this.previewActive = !!preview?.libIk; event.target.checked = this.previewActive; }
-            })}}),
-        ]);
         if (!draft)
           return h("section", { class: "kasuga-lib-ik" }, [
             h("div", { class: "kasuga-ik-toolbar" }),
-            heading,
-            previewSwitch,
             list,
           ]);
         const form = h(
@@ -4340,8 +4329,6 @@
         );
         return h("section", { class: "kasuga-lib-ik" }, [
           h("div", { class: "kasuga-ik-toolbar" }),
-          heading,
-          previewSwitch,
           form,
           h("div", { class: "kasuga-row" }, [
             buttonNode("自动同步设置", configureSync),
@@ -4390,6 +4377,35 @@
     mountLibIkBar(libIkVue.$el);
     return !!existing;
   }
+  function syncLibIkPreviewRow() {
+    const input = libIkPreviewInput;
+    if (!input) return;
+    const active = !!preview?.libIk;
+    input.checked = active;
+    input.disabled = !Project?.kasuga_metadata?.ik;
+    if (libIkVue) libIkVue.previewActive = active;
+  }
+  function createLibIkPreviewRow() {
+    const input = element("input", {
+      id: "kasuga-lib-ik-preview",
+      type: "checkbox",
+      className: "focusable_input toggle_switch",
+    });
+    input.setAttribute("aria-label", "IK 预览");
+    input.onchange = () => panelGuard(() => {
+      try {
+        if (input.checked) { if (!preview) startPreview(); }
+        else stopPreview();
+      } finally { syncLibIkPreviewRow(); }
+    });
+    libIkPreviewInput = input;
+    const row = element("div", { className: "kasuga-lib-ik-preview" });
+    row.append(
+      element("label", { htmlFor: "kasuga-lib-ik-preview" }, "IK 预览"),
+      input,
+    );
+    return row;
+  }
   function refreshConfig(force = false) {
     if (!configPanel || !Project) { clearIkArrows(); return; }
     const bones = selectedBones(),
@@ -4402,6 +4418,9 @@
     disposeCoordinateToolbars();
     destroyLibIkUI();
     root.replaceChildren();
+    const previewRow = createLibIkPreviewRow();
+    root.append(previewRow);
+    syncLibIkPreviewRow();
     const tabs = element("div", { className: "kasuga-row" });
     button("IK 配置", () => enterConfigMode("ik"), tabs, "ik-mode");
     button("物理配置", () => enterConfigMode("physics"), tabs, "physics-mode");
@@ -5411,6 +5430,9 @@
       #panel_kasuga_components {padding:8px;overflow:auto;min-width:230px}
       #panel_kasuga_components .kasuga-row {display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
       #panel_kasuga_components .kasuga-row input {width:29%;min-width:0;flex:1}
+      #panel_kasuga_components .kasuga-lib-ik-preview {display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:12px}
+      #panel_kasuga_components .kasuga-lib-ik-preview label {margin:0;cursor:pointer}
+      #panel_kasuga_components .kasuga-lib-ik-preview input {margin:0;flex:none}
       #panel_kasuga_components .kasuga-field {padding:6px 0;border-top:1px solid var(--color-border)}
       #panel_kasuga_components .kasuga-field.is-disabled {opacity:.4;pointer-events:none}
       #panel_kasuga_components .kasuga-dof-flag {display:inline-block;font-size:11px;padding:1px 6px;border:1px solid var(--color-border);opacity:.75}
@@ -5859,7 +5881,7 @@
     if (!preview) return;
     const old = preview;
     preview = null;
-    if (libIkVue) libIkVue.previewActive = false;
+    syncLibIkPreviewRow();
     old.restore();
     old.restoreHierarchy();
     old.overlay.removeFromParent
@@ -6386,6 +6408,7 @@
       libIk, runtimes, diagnostics, poses, syncHierarchy, reapply, prepareRender, validationError: "", solveMilliseconds: 0,
     };
     if (libIkVue) libIkVue.previewActive = libIk;
+    syncLibIkPreviewRow();
     if (libIk) prepareRender(); else tick();
   }
   function listen(target, event, callback) {
@@ -6584,6 +6607,7 @@
       disposeEditor();
       configPanel?.delete();
       configPanel = null;
+      libIkPreviewInput = null;
       configDisposers
         .splice(0)
         .reverse()

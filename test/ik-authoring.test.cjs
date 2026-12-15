@@ -167,7 +167,7 @@ function host(groups, metadata = {}) {
   const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
   // Expose the actual host adapters without installing the unrelated editor GUI.
   vm.runInContext(source.replace('  Plugin.register("kasuga_model_components", {',
-    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars,syncLibIkSelectionFromOutliner,updateIkArrows,clearIkArrows};\n  Plugin.register("kasuga_model_components", {'), context);
+    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, createLibIkPreviewRow, syncLibIkPreviewRow, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars,syncLibIkSelectionFromOutliner,updateIkArrows,clearIkArrows};\n  Plugin.register("kasuga_model_components", {'), context);
   return { api: context.hostApi, project: context.Project, groups: Group.all, Group, Modes, modeSwitches, errors, edits, dialogs, document: context.document,BarItems,Toolbars,panel };
 }
 
@@ -469,6 +469,31 @@ test("shared goal bindings survive deletion and shared driven joints remain forb
   assert.deepEqual(core.captureIk(removed.asset, groups), removed);
   const shared = core.appendIkChain(f.ik, f.groups.slice(0,7).map(describe), describe(f.groups[7]), "bad");
   assert.throws(() => core.hydrateIk(shared, fixture().groups), /driven role shared/);
+});
+
+test("lib IK panel drops the DLS heading and mounts the preview toggle row", () => {
+  const f = fixture(), h = host(f.groups), empty = new Node("section");
+  h.api.renderLibIk(empty);
+  assert.equal(empty.querySelectorAll("h3").length, 0);
+  assert.equal(empty.querySelectorAll("input").filter(n => n.id === "kasuga-lib-ik-preview").length, 0);
+  const row = h.api.createLibIkPreviewRow();
+  assert.equal(row.className, "kasuga-lib-ik-preview");
+  const label = row.children.find(n => n.tagName === "label");
+  const input = row.children.find(n => n.tagName === "input");
+  assert.equal(label.textContent, "IK 预览");
+  assert.equal(label.htmlFor, "kasuga-lib-ik-preview");
+  assert.equal(input.id, "kasuga-lib-ik-preview");
+  assert.equal(input.type, "checkbox");
+  assert.equal(input.className, "focusable_input toggle_switch");
+  h.api.syncLibIkPreviewRow();
+  assert.equal(input.disabled, true);
+  assert.equal(input.checked, false);
+  h.project.kasuga_metadata = { ik: f.ik };
+  h.api.syncLibIkPreviewRow();
+  assert.equal(input.disabled, false);
+  const filled = new Node("section"); assert.equal(h.api.renderLibIk(filled), true);
+  assert.equal(filled.querySelectorAll("h3").length, 0);
+  assert.equal(filled.querySelectorAll("input").filter(n => n.id === "kasuga-lib-ik-preview").length, 0);
 });
 
 test("empty and multi-chain panels build the native tree and expand only the appended chain", () => {
