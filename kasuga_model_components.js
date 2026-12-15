@@ -916,15 +916,117 @@
     }
     return null;
   }
+  // World direction = Group world rotation × frame_orientation × joint-frame vector.
+  function ikFrameWorldDirection(worldQuaternion, joint, local) {
+    if (!Array.isArray(local) || local.length !== 3) return null;
+    if (!Array.isArray(worldQuaternion) || worldQuaternion.length !== 4) return null;
+    const q = [0, 0, 0, 1];
+    ikQuatMultiply(worldQuaternion, joint?.frame_orientation || [0, 0, 0, 1], q);
+    const out = [0, 0, 0];
+    ikQuatRotate(q, local, out);
+    return out;
+  }
   // World reference direction = Group world rotation × frame_orientation × reference_direction.
   function ikReferenceWorldDirection(worldQuaternion, joint) {
     if (!joint || !Array.isArray(joint.reference_direction)) return null;
-    if (!Array.isArray(worldQuaternion) || worldQuaternion.length !== 4) return null;
-    const q = [0, 0, 0, 1];
-    ikQuatMultiply(worldQuaternion, joint.frame_orientation || [0, 0, 0, 1], q);
-    const out = [0, 0, 0];
-    ikQuatRotate(q, joint.reference_direction, out);
-    return out;
+    return ikFrameWorldDirection(worldQuaternion, joint, joint.reference_direction);
+  }
+  // Screen-constant sizes follow Blockbench Preview.calculateControlScale (preview.ts:1695):
+  // perspective camera height at distance = 2·dist·tan(fov/2); orthographic visible height is
+  // (top-bottom)/zoom. Blockbench's own 13.4px control maps to the same ratios (preview.ts:1534).
+  const IK_GIZMO_ARROW_PIXELS = 72, IK_GIZMO_SECTOR_RATIO = 0.6, IK_GIZMO_ENDPOINT_PIXELS = 4;
+  function ikGizmoWorldPerPixel(camera, distance, viewportHeight) {
+    if (!(viewportHeight > 0) || !Number.isFinite(viewportHeight)) return 0;
+    if (camera?.isOrtho || camera?.isOrthographicCamera) {
+      const top = Number(camera.top), bottom = Number(camera.bottom), zoom = Number(camera.zoom);
+      if (!(Math.abs(top - bottom) > 1e-9) || !(zoom > 0)) return 0;
+      return Math.abs(top - bottom) / zoom / viewportHeight;
+    }
+    const fov = Number(camera?.fov);
+    if (!(fov > 0) || !Number.isFinite(distance) || distance < 0) return 0;
+    return distance * 2 * Math.tan(fov * IK_RAD / 2) / viewportHeight;
+  }
+  function ikGizmoWorldLength(camera, distance, viewportHeight, pixels) {
+    return ikGizmoWorldPerPixel(camera, distance, viewportHeight) * pixels;
+  }
+  function ikRotationGizmoSpec(axisIndex, axis, zero, state, minDeg, maxDeg, full = false) {
+    const limited = state === "LIMITED";
+    const min = limited ? (Number.isFinite(minDeg) ? minDeg : 0) * IK_RAD : 0;
+    const max = limited ? (Number.isFinite(maxDeg) ? maxDeg : 360) * IK_RAD : Math.PI * 2;
+    const span = max - min, whole = state === "FREE" || full || span >= Math.PI * 2 - 1e-6;
+    return {
+      axisIndex, axis: norm(axis), zero: norm(zero), state,
+      min: limited ? min : 0, max: limited ? max : Math.PI * 2,
+      start: whole ? 0 : min, sweep: whole ? Math.PI * 2 : Math.max(0, span), full: whole,
+    };
+  }
+  // Rotation visualization descriptors in joint frame. Explicit dof axes are joint-frame X/Y/Z;
+  // legacy HINGE uses its signed axis/reference_direction. Zero angle for generic dof axes uses
+  // ikDefaultReferenceDirection(axis), so positive sweep is right-handed around +axis.
+  function ikRotationGizmoSpecs(joint) {
+    if (!joint) return [];
+    if (!joint.dof) {
+      if (joint.type === "FIXED" || joint.type === "PRISMATIC") return [];
+      if (joint.type === "FREE_ROTATION")
+        return IK_DOF_AXES.map((_, index) => {
+          const axis = [0, 0, 0]; axis[index] = 1;
+          return ikRotationGizmoSpec(index, axis, ikDefaultReferenceDirection(axis), "FREE", 0, 360);
+        });
+      const index = ikDisplayAxisIndex(joint);
+      const axis = Array.isArray(joint.axis) && joint.axis.length === 3 ? norm(joint.axis) : [0, 0, 1];
+      const zero = Array.isArray(joint.reference_direction) && joint.reference_direction.length === 3
+        ? norm(joint.reference_direction) : ikDefaultReferenceDirection(axis);
+      return [ikRotationGizmoSpec(index, axis, zero, "LIMITED", joint.min, joint.max)];
+    }
+    const states = ikJointDofStates(joint);
+    return IK_DOF_AXES.flatMap((key, index) => {
+      const state = states[index];
+      if (state === "LOCKED") return [];
+      let axis;
+      if (joint.type === "HINGE" && Array.isArray(joint.axis) && joint.axis.length === 3) axis = norm(joint.axis);
+      else { axis = [0, 0, 0]; axis[index] = 1; }
+      const zero = joint.type === "HINGE" && Array.isArray(joint.reference_direction) && joint.reference_direction.length === 3
+        ? norm(joint.reference_direction) : ikDefaultReferenceDirection(axis);
+      const limit = joint.dof.rotation?.[key];
+      return [ikRotationGizmoSpec(index, axis, zero, state, limit?.min, limit?.max)];
+    });
+  }
+  // Translation visualization descriptors in model pixels (joint-frame direction).
+  function ikTranslationGizmoSpecs(joint) {
+    if (!joint) return [];
+    if (!joint.dof) {
+      if (joint.type !== "PRISMATIC") return [];
+      const index = ikDisplayAxisIndex(joint), axis = [0, 0, 0];
+      if (Array.isArray(joint.axis) && joint.axis.length === 3) {
+        const unit = norm(joint.axis); for (let i = 0; i < 3; i++) axis[i] = unit[i];
+      } else axis[index] = 1;
+      const min = Number.isFinite(joint.min) ? joint.min : 0, max = Number.isFinite(joint.max) ? joint.max : 0;
+      return min < max ? [{ axisIndex: index, axis, state: "LIMITED", min, max }] : [];
+    }
+    const translation = joint.dof.translation;
+    if (!translation) return [];
+    const states = ikTranslationDofStates(joint);
+    return IK_DOF_AXES.flatMap((key, index) => {
+      if (states[index] !== "LIMITED") return [];
+      const limit = translation[key];
+      if (!limit || limit.state !== "LIMITED") return [];
+      const axis = [0, 0, 0]; axis[index] = 1;
+      const min = Number.isFinite(limit.min) ? limit.min : 0, max = Number.isFinite(limit.max) ? limit.max : 0;
+      return min < max ? [{ axisIndex: index, axis, state: "LIMITED", min, max }] : [];
+    });
+  }
+  function ikTranslationGizmoSegments(joint, pivot, worldQuaternion) {
+    if (!Array.isArray(pivot) || pivot.length !== 3) return [];
+    return ikTranslationGizmoSpecs(joint).map(spec => {
+      const world = ikFrameWorldDirection(worldQuaternion, joint, spec.axis);
+      if (!world) return null;
+      const axis = norm(world);
+      if (length(axis) < 0.5) return null;
+      return {
+        axisIndex: spec.axisIndex, axis, state: spec.state, min: spec.min, max: spec.max,
+        start: add(pivot, mul(axis, spec.min)), end: add(pivot, mul(axis, spec.max)),
+      };
+    }).filter(Boolean);
   }
   function hingeLink(role) {
     return { role, type: "HINGE", reference: "BIND", frame_orientation: [0, 0, 0, 1],
@@ -1975,7 +2077,9 @@
     ikPreviewRejectReason, ikPreviewChain, ikSetJointPreset, ikSetAxisState, ikSetAxisLimit,
     ikSetTranslationState, ikSetTranslationLimit, ikSetJointAxis, ikResizeVariableScales,
     ikDefaultReferenceDirection, ikFixReferenceDirection, ikChainConfigIssue, ikChainWarningTitle,
-    ikRoleNode, ikReferenceWorldDirection,
+    ikRoleNode, ikReferenceWorldDirection, ikFrameWorldDirection,
+    ikGizmoWorldPerPixel, ikGizmoWorldLength, ikRotationGizmoSpecs, ikTranslationGizmoSpecs,
+    ikTranslationGizmoSegments,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
     IK_PIXELS_PER_BLOCK, projectHingeAngle, hingeLocalRotation, extractHingeAngle, createDlsRuntime,
     projectSphericalAngles, sphericalLocalRotation, extractSphericalAngles,
@@ -2656,7 +2760,8 @@
   // Reentrancy guard: tree click -> native outliner select must not feed back into tree sync.
   let ikSelectionSyncing = false;
   let ikArrowOverlay = null;
-  const ikArrowObjects = new Map(), IK_ARROW_COLOR = 0xff8c00, IK_ARROW_LENGTH = 16;
+  const ikArrowObjects = new Map(), IK_ARROW_COLOR = 0xff8c00, IK_AXIS_COLOR = 0x00bcd4, IK_ARROW_LENGTH = 16;
+  const ikGizmoScratch = {};
   // One native toolbar per plugin instance: a new Action or Toolbar on every panel
   // render would grow BarItems and Toolbars across plugin reloads.
   let libIkBar;
@@ -2791,7 +2896,7 @@
     });
   }
   function clearIkArrows() {
-    for (const entry of ikArrowObjects.values()) disposeIkArrowObject(entry.arrow);
+    for (const entry of ikArrowObjects.values()) disposeIkArrowObject(entry.object);
     ikArrowObjects.clear();
     if (ikArrowOverlay) {
       ikArrowOverlay.parent?.remove?.(ikArrowOverlay);
@@ -2803,50 +2908,104 @@
       ikArrowOverlay = null;
     }
   }
-  function ikSelectedArrowSpecs(currentState) {
+  function ikSelectedGizmoJoints(currentState) {
     if (!Project || configMode !== "ik") return [];
     const sync = libIkSelectionSync;
     const ik = sync && sync.project === Project && sync.draft ? sync.draft : Project.kasuga_metadata?.ik;
     const selectedNode = currentState?.selectedNode ?? ikTreeState.get(Project)?.selectedNode;
     if (!ik?.asset || !ik.role_bindings || !selectedNode) return [];
-    const specs = [];
+    const joints = [];
     const addJoint = (chain, joint, index) => {
-      if (!joint || !Array.isArray(joint.reference_direction)) return;
-      if (ikJointDofStates(joint).every(state => state === "LOCKED")) return;
+      if (!joint) return;
+      if (ikJointDofStates(joint).every(state => state === "LOCKED") &&
+          ikTranslationGizmoSpecs(joint).length === 0) return;
       const uuid = ik.role_bindings[joint.role];
       const group = groupList().find(candidate => candidate.uuid === uuid);
       if (!group?.mesh) return;
       const worldQ = group.mesh.getWorldQuaternion(new THREE.Quaternion()).toArray();
-      const direction = ikReferenceWorldDirection(worldQ, joint);
-      if (!direction) return;
       const origin = group.mesh.getWorldPosition(new THREE.Vector3());
-      specs.push({
-        key: `${chain.id}:${index}`,
-        origin,
-        direction: new THREE.Vector3().fromArray(direction).normalize(),
-      });
+      joints.push({ key: `${chain.id}:${index}`, joint, origin, worldQ });
     };
     for (const chain of ik.asset.chains || []) {
       if (selectedNode === chain.id) {
         (chain.links || []).forEach((joint, index) => addJoint(chain, joint, index));
-        return specs;
+        return joints;
       }
       const prefix = chain.id + ":joint:";
       if (selectedNode.startsWith(prefix)) {
         const index = Number(selectedNode.slice(prefix.length));
         if (Number.isInteger(index) && chain.links?.[index]) addJoint(chain, chain.links[index], index);
-        return specs;
+        return joints;
       }
     }
-    return specs;
+    return joints;
+  }
+  function ikPrepareGizmoObject(object, name) {
+    object.name = name;
+    object.no_export = true;
+    object.traverse?.((child) => {
+      if (child.material) {
+        child.material.depthTest = false;
+        child.material.depthWrite = false;
+        // Render after the host's transparent selection gizmo (renderOrder 999).
+        child.material.transparent = true;
+      }
+      child.renderOrder = 1100;
+    });
+    return object;
+  }
+  function ikSectorGeometry(start, sweep) {
+    const segments = Math.max(2, Math.ceil(Math.abs(sweep) / (Math.PI / 24)));
+    const positions = [0, 0, 0];
+    for (let i = 0; i <= segments; i++) {
+      const angle = start + sweep * (i / segments);
+      positions.push(Math.cos(angle), Math.sin(angle), 0);
+    }
+    const indices = [];
+    for (let i = 0; i < segments; i++) indices.push(0, i + 1, i + 2);
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setIndex(indices);
+    return geometry;
+  }
+  function ikGizmoScratchGet() {
+    if (!ikGizmoScratch.dir) {
+      ikGizmoScratch.dir = new THREE.Vector3();
+      ikGizmoScratch.axis = new THREE.Vector3();
+      ikGizmoScratch.zero = new THREE.Vector3();
+      ikGizmoScratch.trans = new THREE.Vector3();
+      ikGizmoScratch.basisX = new THREE.Vector3();
+      ikGizmoScratch.basisY = new THREE.Vector3();
+      ikGizmoScratch.basisZ = new THREE.Vector3();
+      ikGizmoScratch.unitX = new THREE.Vector3(1, 0, 0);
+      ikGizmoScratch.zeroOrigin = new THREE.Vector3();
+      ikGizmoScratch.cameraPos = new THREE.Vector3();
+      ikGizmoScratch.matrix = new THREE.Matrix4();
+    }
+    return ikGizmoScratch;
+  }
+  function ikOrientSector(object, origin, axisVec, zeroVec, radius) {
+    const s = ikGizmoScratchGet(), z = s.basisZ.copy(axisVec).normalize(), x = s.basisX.copy(zeroVec);
+    x.addScaledVector(z, -x.dot(z));
+    if (x.lengthSq() < 1e-12) {
+      x.set(1, 0, 0);
+      if (Math.abs(z.x) > 0.9) x.set(0, 1, 0);
+      x.addScaledVector(z, -x.dot(z));
+    }
+    x.normalize();
+    const y = s.basisY.crossVectors(z, x).normalize();
+    s.matrix.makeBasis(x, y, z);
+    object.quaternion.setFromRotationMatrix(s.matrix);
+    object.position.copy(origin);
+    object.scale.setScalar(radius);
   }
   function updateIkArrows() {
     if (typeof THREE === "undefined" || typeof Canvas === "undefined" || !Canvas.scene) {
       clearIkArrows();
       return;
     }
-    const specs = ikSelectedArrowSpecs();
-    if (!specs.length) {
+    const joints = ikSelectedGizmoJoints();
+    if (!joints.length) {
       clearIkArrows();
       return;
     }
@@ -2858,31 +3017,114 @@
       ikArrowOverlay.no_export = true;
       Canvas.scene.add(ikArrowOverlay);
     }
+    const s = ikGizmoScratchGet();
+    const view = typeof Preview !== "undefined" ? Preview.selected : null;
+    const camera = view?.camera || null;
+    const cameraInfo = camera ? {
+      isOrtho: !!camera.isOrthographicCamera, fov: camera.fov, zoom: camera.zoom,
+      top: camera.top, bottom: camera.bottom,
+    } : null;
+    let viewportHeight = Number(view?.height) || 0;
+    if (!(viewportHeight > 0))
+      viewportHeight = Number(view?.renderer?.domElement?.clientHeight) ||
+        (typeof window !== "undefined" ? window.innerHeight : 0) || 1;
+    const cameraPosition = camera
+      ? (camera.getWorldPosition ? camera.getWorldPosition(s.cameraPos) : camera.position)
+      : null;
     const active = new Set();
-    for (const spec of specs) {
-      active.add(spec.key);
-      let entry = ikArrowObjects.get(spec.key);
-      if (!entry) {
-        const arrow = new THREE.ArrowHelper(spec.direction, spec.origin, IK_ARROW_LENGTH, IK_ARROW_COLOR, 4, 2);
-        arrow.name = "Kasuga IK reference arrow: " + spec.key;
-        arrow.no_export = true;
-        arrow.traverse?.((child) => {
-          if (child.material) {
-            child.material.depthTest = false;
-            child.material.depthWrite = false;
-          }
-          child.renderOrder = 1000;
-        });
-        entry = { arrow };
-        ikArrowObjects.set(spec.key, entry);
+    const ensure = (key, kind, signature, create) => {
+      active.add(key);
+      let entry = ikArrowObjects.get(key);
+      if (entry && (entry.kind !== kind || entry.signature !== signature)) {
+        disposeIkArrowObject(entry.object);
+        ikArrowObjects.delete(key);
+        entry = null;
       }
-      entry.arrow.position.copy(spec.origin);
-      entry.arrow.setDirection(spec.direction);
-      if (entry.arrow.parent !== ikArrowOverlay) ikArrowOverlay.add(entry.arrow);
+      if (!entry) {
+        const object = create();
+        object.no_export = true;
+        entry = { kind, signature, object };
+        ikArrowObjects.set(key, entry);
+      }
+      if (entry.object.parent !== ikArrowOverlay) ikArrowOverlay.add(entry.object);
+      return entry.object;
+    };
+    const makeArrow = (name, color) => ikPrepareGizmoObject(
+      new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), s.zeroOrigin, 1, color, 0.25, 0.12), name);
+    for (const item of joints) {
+      const { key: jointKey, joint, origin, worldQ } = item;
+      const distanceToJoint = cameraPosition ? cameraPosition.distanceTo(origin) : 0;
+      const worldPerPixel = cameraInfo ? ikGizmoWorldPerPixel(cameraInfo, distanceToJoint, viewportHeight) : 0;
+      const arrowLength = worldPerPixel > 0 ? worldPerPixel * IK_GIZMO_ARROW_PIXELS
+        : (cameraInfo ? 1e-4 : IK_ARROW_LENGTH);
+      const headLength = Math.max(arrowLength * 0.25, 1e-5);
+      const headWidth = Math.max(arrowLength * 0.12, 1e-5);
+      const sectorRadius = Math.max(arrowLength * IK_GIZMO_SECTOR_RATIO, 1e-5);
+      const endpointRadius = Math.max(worldPerPixel > 0 ? worldPerPixel * IK_GIZMO_ENDPOINT_PIXELS : arrowLength / 18, 1e-4);
+      const referenceWorld = ikReferenceWorldDirection(worldQ, joint);
+      if (referenceWorld) {
+        const dir = s.dir.set(referenceWorld[0], referenceWorld[1], referenceWorld[2]).normalize();
+        const arrow = ensure(`${jointKey}:ref`, "arrow", "ref",
+          () => makeArrow("Kasuga IK reference arrow: " + jointKey, IK_ARROW_COLOR));
+        arrow.position.copy(origin);
+        arrow.setDirection(dir);
+        arrow.setLength(arrowLength, headLength, headWidth);
+        arrow.userData.ikGizmoLength = arrowLength;
+      }
+      for (const spec of ikRotationGizmoSpecs(joint)) {
+        const worldAxis = ikFrameWorldDirection(worldQ, joint, spec.axis);
+        if (!worldAxis) continue;
+        const axis = s.axis.set(worldAxis[0], worldAxis[1], worldAxis[2]).normalize();
+        const arrow = ensure(`${jointKey}:rot:${spec.axisIndex}`, "arrow", "axis",
+          () => makeArrow(`Kasuga IK axis arrow: ${jointKey}:${spec.axisIndex}`, IK_AXIS_COLOR));
+        arrow.position.copy(origin);
+        arrow.setDirection(axis);
+        arrow.setLength(arrowLength, headLength, headWidth);
+        arrow.userData.ikGizmoLength = arrowLength;
+        const worldZero = ikFrameWorldDirection(worldQ, joint, spec.zero);
+        if (!worldZero) continue;
+        const zero = s.zero.set(worldZero[0], worldZero[1], worldZero[2]).normalize();
+        const signature = `${spec.start.toFixed(6)}:${spec.sweep.toFixed(6)}`;
+        const sector = ensure(`${jointKey}:sector:${spec.axisIndex}`, "sector", signature, () => {
+          const material = new THREE.MeshBasicMaterial({
+            color: IK_ARROW_COLOR, transparent: true, opacity: 0.25,
+            depthWrite: false, side: THREE.DoubleSide,
+          });
+          return ikPrepareGizmoObject(new THREE.Mesh(ikSectorGeometry(spec.start, spec.sweep), material),
+            `Kasuga IK rotation sector: ${jointKey}:${spec.axisIndex}`);
+        });
+        ikOrientSector(sector, origin, axis, zero, sectorRadius);
+      }
+      for (const spec of ikTranslationGizmoSpecs(joint)) {
+        const worldAxis = ikFrameWorldDirection(worldQ, joint, spec.axis);
+        if (!worldAxis) continue;
+        const axis = s.trans.set(worldAxis[0], worldAxis[1], worldAxis[2]).normalize();
+        const baseKey = `${jointKey}:trans:${spec.axisIndex}`;
+        const line = ensure(baseKey, "line", "limit", () => {
+          const geometry = new THREE.BufferGeometry();
+          geometry.setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0, 1, 0, 0], 3));
+          const material = new THREE.LineBasicMaterial({ color: IK_ARROW_COLOR });
+          return ikPrepareGizmoObject(new THREE.Line(geometry, material),
+            `Kasuga IK translation segment: ${baseKey}`);
+        });
+        line.position.copy(origin).addScaledVector(axis, spec.min);
+        line.quaternion.setFromUnitVectors(s.unitX, axis);
+        line.scale.set(spec.max - spec.min, 1, 1);
+        for (let end = 0; end < 2; end++) {
+          const point = ensure(`${baseKey}:p${end}`, "point", "endpoint", () => {
+            const geometry = new THREE.SphereGeometry(1, 10, 8);
+            const material = new THREE.MeshBasicMaterial({ color: IK_ARROW_COLOR });
+            return ikPrepareGizmoObject(new THREE.Mesh(geometry, material),
+              `Kasuga IK translation endpoint: ${baseKey}:${end}`);
+          });
+          point.position.copy(origin).addScaledVector(axis, end ? spec.max : spec.min);
+          point.scale.setScalar(endpointRadius);
+        }
+      }
     }
     for (const [key, entry] of [...ikArrowObjects]) {
       if (active.has(key)) continue;
-      disposeIkArrowObject(entry.arrow);
+      disposeIkArrowObject(entry.object);
       ikArrowObjects.delete(key);
     }
   }
@@ -6304,6 +6546,7 @@
         enterConfigMode,
         refreshConfig,
         createLibIk, commitLibIk, renderLibIk,
+        updateIkArrows, clearIkArrows,
         beginBonePick,
         commitConfig,
         syncToGame,

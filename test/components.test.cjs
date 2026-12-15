@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const core = require("../kasuga_model_components.js");
 require("./ik-authoring.test.cjs");
 require("./ik-preview.test.cjs");
+require("./ik-gizmo.test.cjs");
 const rig = () => ({
   version: 1,
   bones: [
