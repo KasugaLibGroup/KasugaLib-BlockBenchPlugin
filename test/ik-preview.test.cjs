@@ -45,7 +45,7 @@ test('KEEP_LAST_VALID retains only a satisfied pose when a later target is unrea
   assert.notEqual(failed.status,'SATISFIED'); assert.deepEqual(failed.angles,solved.angles);
 });
 test('the pinned six-hinge fixture matches the Java DLS angles and TCP within 1e-3', () => {
-  const model=JSON.parse(fs.readFileSync(require.resolve('../examples/ik-six-hinge.bbmodel'),'utf8')), ik=model.kasuga_lib.ik, chain=copy(ik.asset.chains[0]), bones=model.kasuga_lib.bones;
+  const model=JSON.parse(fs.readFileSync(require.resolve('../examples/ik-six-hinge.bbmodel'),'utf8')), ik=model.lattice.ik, chain=copy(ik.asset.chains[0]), bones=model.lattice.bones;
   const role=r=>bones.find(b=>b.id===ik.role_bindings[r]), locals=chain.links.map(j=>{const b=role(j.role),parent=bones.find(p=>p.id===b.parent);return {position:b.pivot.map((v,k)=>(v-(parent?.pivot[k]||0))/16),orientation:[0,0,0,1]};});
   const runtime=core.createDlsRuntime(chain,locals,{position:[0,0,0],orientation:core.quaternionFromDegrees([0,35,0])},{position:[0,.5,0],orientation:[0,0,0,1]});
   // Independent FK of [.35,-.45,.55,.25,-.30,.20], including mount and authored TCP.

@@ -67,16 +67,16 @@ const assert = require("node:assert/strict");
           actual = JSON.parse(JSON.stringify(model));
         const a = kind === "bedrock" ? actual["minecraft:geometry"][0] : actual,
           b = kind === "bedrock" ? original["minecraft:geometry"][0] : original;
-        delete a.kasuga_lib;
-        delete b.kasuga_lib;
+        delete a.lattice;
+        delete b.lattice;
         check(
           JSON.stringify(actual) === JSON.stringify(original),
           `${kind}: plugin changed native structure`,
         );
       };
       newProject(Formats.bedrock);
-      Project.name = "kasuga_components_demo";
-      Project.geometry_name = "kasuga_components_demo";
+      Project.name = "lattice_components_demo";
+      Project.geometry_name = "lattice_components_demo";
       const base = new Group({ name: "base", origin: [0, 0, 0] }).init(),
         mid = new Group({ name: "mid", origin: [0, 8, 0] }).addTo(base).init(),
         tip = new Group({ name: "tip", origin: [0, 16, 0] }).addTo(mid).init(),
@@ -104,7 +104,7 @@ const assert = require("node:assert/strict");
       const texture = new Texture({ name: "rig.png" })
         .fromDataURL(textureCanvas.toDataURL())
         .add(false);
-      tip.kasuga_components = {
+      tip.lattice_components = {
         ik: {
           target: target.uuid,
           links: [{ bone: base.uuid }, { bone: mid.uuid }],
@@ -113,7 +113,7 @@ const assert = require("node:assert/strict");
           max_step: 45,
         },
       };
-      base.kasuga_components = {
+      base.lattice_components = {
         physics: {
           shape: "box",
           mode: "kinematic",
@@ -133,7 +133,7 @@ const assert = require("node:assert/strict");
       })
         .addTo(tail)
         .init();
-      tail.kasuga_components = {
+      tail.lattice_components = {
         physics: {
           shape: "capsule",
           mode: "rotation",
@@ -149,7 +149,7 @@ const assert = require("node:assert/strict");
         name: "exhaust",
         position: [0, 16, 0],
         rotation: [0, 0, 90],
-        kasuga_emitter: {
+        lattice_emitter: {
           rate: 60,
           max_particles: 128,
           space: "world",
@@ -205,7 +205,7 @@ const assert = require("node:assert/strict");
           JSON.stringify(Group.all.map((g) => g.rotation)),
         "preview changed authored rotations",
       );
-      check(baseModel.kasuga_lib.emitters.length === 1, "emitter not saved");
+      check(baseModel.lattice.emitters.length === 1, "emitter not saved");
       check(
         Outliner.elements.length === originalNodes,
         "point became geometry",
@@ -225,7 +225,7 @@ const assert = require("node:assert/strict");
       KasugaModelComponents.stopPreview();
       const java = Codecs.java_block.compile({ raw: true });
       check(
-        java.kasuga_lib.bindings.length === Cube.all.length,
+        java.lattice.bindings.length === Cube.all.length,
         "Java element bindings",
       );
       checkBase(java, "java");
@@ -235,7 +235,7 @@ const assert = require("node:assert/strict");
       settings.export_empty_groups.value = false;
       const bedrock = Codecs.bedrock.compile({ raw: true });
       check(
-        bedrock["minecraft:geometry"][0].kasuga_lib.emitters.length === 1,
+        bedrock["minecraft:geometry"][0].lattice.emitters.length === 1,
         "Bedrock extension placement",
       );
       checkBase(bedrock, "bedrock");
@@ -268,7 +268,7 @@ const assert = require("node:assert/strict");
       mass.value = "2";
       mass.dispatchEvent(new Event("input"));
       panel.node.querySelector('[data-action="apply"]').click();
-      check(bone.kasuga_components.physics.mass === 2, "physics panel save");
+      check(bone.lattice_components.physics.mass === 2, "physics panel save");
       const endBone = Group.all.find((g) => g.name === "tip");
       endBone.select();
       BarItems.kasuga_ik.click();
@@ -279,7 +279,7 @@ const assert = require("node:assert/strict");
       iterations.value = "48";
       iterations.dispatchEvent(new Event("input"));
       panel.node.querySelector('[data-action="apply"]').click();
-      check(endBone.kasuga_components.ik.iterations === 48, "IK panel save");
+      check(endBone.lattice_components.ik.iterations === 48, "IK panel save");
       check(
         KasugaModelComponents.editor.bones.length === Group.all.length,
         "diamond bones missing",
@@ -324,7 +324,7 @@ const assert = require("node:assert/strict");
       window.isApp = true;
       Project.save_path = "/preview-author.bbmodel";
       localStorage.setItem(
-        "kasuga_live:/preview-author.bbmodel",
+        "lattice_live:/preview-author.bbmodel",
         JSON.stringify({
           enabled: true,
           directory: "/preview-pack",
@@ -343,40 +343,40 @@ const assert = require("node:assert/strict");
         files.get("/preview-pack/assets/smoke/models/live.bbmodel"),
       );
       check(
-        live.kasuga_lib.bones.some((b) => b.components.ik?.iterations === 48),
+        live.lattice.bones.some((b) => b.components.ik?.iterations === 48),
         "save hook did not publish updated IK",
       );
-      const oldMarker = files.get("/preview-pack/.kasuga-sync.json");
+      const oldMarker = files.get("/preview-pack/.lattice-sync.json");
       Codecs.project.afterSave("/preview-author.bbmodel");
       check(
-        oldMarker !== files.get("/preview-pack/.kasuga-sync.json"),
+        oldMarker !== files.get("/preview-pack/.lattice-sync.json"),
         "save hook did not advance generation",
       );
       window.require = originalRequire;
       window.isApp = originalIsApp;
       window.addRecentProject = oldAddRecent;
       window.updateRecentProjectThumbnail = oldThumbnail;
-      Locator.all.find((l) => l.kasuga_emitter?.particle).select();
+      Locator.all.find((l) => l.lattice_emitter?.particle).select();
       BarItems.kasuga_edit_emitter.click();
       check(Dialog.open?.id === "kasuga_emitter", "emitter dialog failed");
       Dialog.open.setFormValues({ color: "#22aaff", speed: 9 });
       Dialog.open.confirm();
       check(
-        Locator.all.find((l) => l.kasuga_emitter?.particle).kasuga_emitter
+        Locator.all.find((l) => l.lattice_emitter?.particle).lattice_emitter
           .particle.color === "#22aaff",
         "emitter dialog save",
       );
-      const before = bone.kasuga_components.physics.mass;
+      const before = bone.lattice_components.physics.mass;
       Undo.initEdit({ groups: [bone] });
-      bone.kasuga_components.physics.mass = 5;
+      bone.lattice_components.physics.mass = 5;
       Undo.finishEdit("component undo smoke");
       Undo.undo();
       check(
-        bone.kasuga_components.physics.mass === before,
+        bone.lattice_components.physics.mass === before,
         "Undo lost Property",
       );
       Undo.redo();
-      check(bone.kasuga_components.physics.mass === 5, "Redo lost Property");
+      check(bone.lattice_components.physics.mass === 5, "Redo lost Property");
       KasugaModelComponents.startPreview();
       newProject(Formats.java_block);
       check(
@@ -394,7 +394,7 @@ const assert = require("node:assert/strict");
       const quickRoot = new Group({ name: "quick_root", origin: [3, 2, 1], rotation: [0, 0, 35] }).init(),
         quickMid = new Group({ name: "quick_mid", origin: [3, 10, 1] }).addTo(quickRoot).init(),
         quickEnd = new Group({ name: "quick_end", origin: [3, 18, 1] }).addTo(quickMid).init();
-      quickEnd.kasuga_components = { custom: { keep: true } };
+      quickEnd.lattice_components = { custom: { keep: true } };
       Canvas.updateAll();
       quickEnd.select();
       KasugaModelComponents.enterConfigMode("ik");
@@ -413,11 +413,11 @@ const assert = require("node:assert/strict");
       }
       advancedSection.open = false;
       createIkButton.click();
-      check(!quickEnd.kasuga_components.ik && !Group.all.some((g) => g.name === "quick_end_IK目标"),
+      check(!quickEnd.lattice_components.ik && !Group.all.some((g) => g.name === "quick_end_IK目标"),
         "disabled legacy IK create button must not create data");
       // Existing legacy components.ik remains editable, previewable and round-trips.
       const quickTarget = new Group({ name: "quick_target", origin: expectedTarget.toArray() }).init();
-      quickEnd.kasuga_components = {
+      quickEnd.lattice_components = {
         custom: { keep: true },
         ik: {
           target: quickTarget.uuid,
@@ -430,7 +430,7 @@ const assert = require("node:assert/strict");
       Canvas.scene.updateMatrixWorld(true);
       check(quickTarget.mesh.getWorldPosition(new THREE.Vector3()).distanceTo(expectedTarget) < 1e-6, "quick target does not match rotated endpoint");
       KasugaModelComponents.validate(KasugaModelComponents.capture());
-      check(quickEnd.kasuga_components.custom.keep, "legacy IK lost unrelated data");
+      check(quickEnd.lattice_components.custom.keep, "legacy IK lost unrelated data");
       quickEnd.select();
       KasugaModelComponents.enterConfigMode("ik");
       check(panel.node.querySelector('[data-action="move-target"]'), "existing legacy IK must keep its move-target action");
@@ -438,24 +438,24 @@ const assert = require("node:assert/strict");
       quickIterations.value = "48";
       quickIterations.dispatchEvent(new Event("input"));
       panel.node.querySelector('[data-action="preview"]').click();
-      check(quickEnd.kasuga_components.ik.iterations === 48 && KasugaModelComponents.preview, "preview must apply pending edits first");
+      check(quickEnd.lattice_components.ik.iterations === 48 && KasugaModelComponents.preview, "preview must apply pending edits first");
       KasugaModelComponents.stopPreview();
       quickRoot.select();
       quickMid.multiSelect();
       updateSelection();
       KasugaModelComponents.enterConfigMode("physics");
       panel.node.querySelector('[data-action="enable-physics"]').click();
-      check(quickRoot.kasuga_components.physics && quickMid.kasuga_components.physics, "quick physics batch failed");
-      quickMid.kasuga_components.physics.size = [2, 7, 2];
+      check(quickRoot.lattice_components.physics && quickMid.lattice_components.physics, "quick physics batch failed");
+      quickMid.lattice_components.physics.size = [2, 7, 2];
       KasugaModelComponents.refreshConfig(true);
       const quickMass = panel.node.querySelector('[data-field="mass"] input[type="number"]');
       quickMass.value = "3";
       quickMass.dispatchEvent(new Event("input"));
       panel.node.querySelector('[data-action="preview"]').click();
-      check(quickRoot.kasuga_components.physics.mass === 3 && quickMid.kasuga_components.physics.mass === 3, "batch preview did not apply mass");
-      check(quickMid.kasuga_components.physics.size.join() === "2,7,2", "quick batch overwrote untouched mixed values");
+      check(quickRoot.lattice_components.physics.mass === 3 && quickMid.lattice_components.physics.mass === 3, "batch preview did not apply mass");
+      check(quickMid.lattice_components.physics.size.join() === "2,7,2", "quick batch overwrote untouched mixed values");
       Undo.undo();
-      check(quickRoot.kasuga_components.physics.mass === 1 && quickMid.kasuga_components.physics.mass === 1, "quick batch undo was not atomic");
+      check(quickRoot.lattice_components.physics.mass === 1 && quickMid.lattice_components.physics.mass === 1, "quick batch undo was not atomic");
       KasugaModelComponents.validate(KasugaModelComponents.capture());
       newProject(Formats.bedrock);
       const diamondTarget = new Group({name:"diamond_target",origin:[0,16,0]}).init(), ends = [];
@@ -463,7 +463,7 @@ const assert = require("node:assert/strict");
         const base = new Group({name:`${label}_base`,origin:[0,0,0]}).init(),
           mid = new Group({name:`${label}_mid`,origin:[sign*8,8,0]}).addTo(base).init(),
           end = new Group({name:`${label}_end`,origin:[sign*16,0,0]}).addTo(mid).init();
-        end.kasuga_components={ik:{target:diamondTarget.uuid,links:[{bone:base.uuid},{bone:mid.uuid}],iterations:64,tolerance:0.001,max_step:180}};
+        end.lattice_components={ik:{target:diamondTarget.uuid,links:[{bone:base.uuid},{bone:mid.uuid}],iterations:64,tolerance:0.001,max_step:180}};
         ends.push(end);
       }
       ends[0].select();ends[1].multiSelect();updateSelection();KasugaModelComponents.enterConfigMode("ik");
@@ -473,13 +473,13 @@ const assert = require("node:assert/strict");
       diamondsButton.click();
       check(!Dialog.open, "disabled diamonds button must not open its dialog");
       // Existing diamond metadata still drives preview, export and hydration.
-      Project.kasuga_metadata = {
-        ...Project.kasuga_metadata,
+      Project.lattice_metadata = {
+        ...Project.lattice_metadata,
         diamonds: [{ id: "closed", first: ends[0].uuid, second: ends[1].uuid, iterations: 64, tolerance: 0.01 }],
       };
       KasugaModelComponents.startPreview();KasugaModelComponents.preview.tick(1/30);
       check(ends[0].mesh.getWorldPosition(new THREE.Vector3()).distanceTo(ends[1].mesh.getWorldPosition(new THREE.Vector3())) < 0.02, "Blockbench diamond did not close");
-      const diamondSaved=Codecs.project.compile({raw:true}).kasuga_lib;
+      const diamondSaved=Codecs.project.compile({raw:true}).lattice;
       check(diamondSaved.diamonds.length===1,"codec lost diamond definition");
       newProject(Formats.bedrock);
       const imported=new Map();
@@ -487,7 +487,7 @@ const assert = require("node:assert/strict");
         new Group({name:definition.name,origin:definition.pivot}).addTo(imported.get(definition.parent)||"root").init());
       KasugaModelComponents.hydrate(diamondSaved,"bedrock");
       KasugaModelComponents.validate(KasugaModelComponents.capture());
-      check(Project.kasuga_metadata.diamonds[0].first===Group.all.find((g)=>g.name==="a_end").uuid,"diamond references were not remapped to native bones");
+      check(Project.lattice_metadata.diamonds[0].first===Group.all.find((g)=>g.name==="a_end").uuid,"diamond references were not remapped to native bones");
       KasugaModelComponents.startPreview();
       Plugins.registered.kasuga_model_components.onunload();
       check(

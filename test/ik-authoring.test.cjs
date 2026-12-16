@@ -28,7 +28,7 @@ function fixture() {
   const groups = roles.map((role, i) => ({
     uuid: `10000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, name: role,
     origin: [0, i * 8, 0], rotation: [0, 0, 0], export: true, children: [],
-    kasuga_bone: { ik_role: role }, kasuga_components: {},
+    lattice_bone: { ik_role: role }, lattice_components: {},
   }));
   groups.forEach((g, i) => { if (i > 0 && i < 7) { g.parent = groups[i - 1]; g.parent.children.push(g); } });
   groups[7].origin = [4, 32, 0];
@@ -37,7 +37,7 @@ function fixture() {
   asset.chains[0].links.forEach((link, i) => { link.axis = axes[i]; link.reference_direction = i === 3 || i === 5 ? [0, 1, 0] : [1, 0, 0]; });
   asset.chains[0].effector_offset = { position: [1, 2, 3], orientation: core.quaternionFromDegrees([10, 20, 30]) };
   const ik = core.captureIk(asset, groups);
-  const bones = groups.map(g => ({ ...g.kasuga_bone, id: g.uuid, name: g.name, parent: g.parent?.uuid ?? null,
+  const bones = groups.map(g => ({ ...g.lattice_bone, id: g.uuid, name: g.name, parent: g.parent?.uuid ?? null,
     pivot: g.origin.slice(), rotation: g.rotation.slice(), components: {} }));
   return { groups, asset, ik, data: { version: 1, bones, emitters: [], lights: [], bindings: [], ik } };
 }
@@ -61,7 +61,7 @@ function host(groups, metadata = {}) {
   }
   const panel={toolbars:[],addToolbar(toolbar,anchorId){const anchor=Node.all.findLast(n=>n.attributes.toolbar_id===anchorId && n.parentNode);toolbar.label_node=Object.assign(new Node("p"),{className:"panel_toolbar_label",textContent:toolbar.name});anchor.after(toolbar.label_node,toolbar.node);this.toolbars.push(toolbar)}};
   class Group {
-    constructor(data, uuid) { Object.assign(this, data, { uuid, children: [], rotation: data.rotation || [0, 0, 0], kasuga_bone: {}, kasuga_components: {} }); }
+    constructor(data, uuid) { Object.assign(this, data, { uuid, children: [], rotation: data.rotation || [0, 0, 0], lattice_bone: {}, lattice_components: {} }); }
     init() { Group.all.push(this); return this; }
   }
   // Preserve native Group identity for sourceGroup / parent checks.
@@ -145,7 +145,7 @@ function host(groups, metadata = {}) {
   const Modes = { id: "kasuga_ik_mode", edit: false, options: { edit: { select() { modeSwitches.push("edit"); } } } };
   const context = vm.createContext({ Group, Locator: { all: [] }, Modes,
     Vue,NumSlider,Toolbar,BarItems,Toolbars,
-    Plugin: { register() {} }, Project: { kasuga_metadata: copy(metadata) },
+    Plugin: { register() {} }, Project: { lattice_metadata: copy(metadata) },
     Canvas: { updateAll() {} }, Blockbench: { showMessageBox: value => errors.push(value.message), getIconNode: name => Object.assign(new Node("i"), {textContent: name}) },
     console: { error() {} },
     Dialog, guid: () => "30000000-0000-4000-8000-000000000001",
@@ -192,8 +192,8 @@ test("lib IK mapping follows UUID through rename and requires exact unique role 
   const f = fixture(); f.groups[0].name = "renamed_joint";
   assert.deepEqual(core.captureIk(f.asset, f.groups).role_bindings, f.ik.role_bindings);
   for (const [change, error] of [
-    [f => f.groups[1].kasuga_bone.ik_role = "j1", /duplicate role/],
-    [f => f.groups[0].kasuga_bone.ik_role = "", /nonempty identifier/],
+    [f => f.groups[1].lattice_bone.ik_role = "j1", /duplicate role/],
+    [f => f.groups[0].lattice_bone.ik_role = "", /nonempty identifier/],
     [f => f.groups[0].export = false, /missing exported Group/],
     [f => f.groups[0].name = "  ", /name: nonempty/],
     [f => f.groups[1].name = "j1", /duplicate name/],
@@ -250,14 +250,14 @@ test("lib IK collects tip ancestors then reverses them and validates rotated par
 });
 
 test("lib IK capture/hydrate roundtrip restores roles strictly by UUID without partial mutation", () => {
-  const f = fixture(); f.groups.forEach(g => { g.kasuga_bone = {}; });
+  const f = fixture(); f.groups.forEach(g => { g.lattice_bone = {}; });
   f.groups[0].name = "renamed";
   assert.deepEqual(core.hydrateIk(f.ik, f.groups), f.ik);
   assert.deepEqual(core.captureIk(f.asset, f.groups), f.ik);
-  const before = f.groups.map(g => copy(g.kasuga_bone));
+  const before = f.groups.map(g => copy(g.lattice_bone));
   f.groups[1].uuid = "changed-uuid";
   assert.throws(() => core.hydrateIk(f.ik, f.groups), /j2: missing UUID.*explicit rebinding/);
-  assert.deepEqual(f.groups.map(g => g.kasuga_bone), before);
+  assert.deepEqual(f.groups.map(g => g.lattice_bone), before);
 });
 
 test("actual capture/hydrate/exportModel adapters preserve asset and native JSON backups", () => {
@@ -265,19 +265,19 @@ test("actual capture/hydrate/exportModel adapters preserve asset and native JSON
   const first = copy(h.api.capture()); assert.deepEqual(first.ik, f.ik);
   const model = { meta: { format_version: "5.0" }, elements: [], groups: [], unhandled_root_fields: { vendor: 42 } };
   h.api.exportModel("bbmodel", { model });
-  assert.deepEqual(copy(model.kasuga_lib.ik), f.ik);
-  assert.deepEqual(copy(model.unhandled_root_fields.kasuga_lib), copy(model.kasuga_lib));
+  assert.deepEqual(copy(model.lattice.ik), f.ik);
+  assert.deepEqual(copy(model.unhandled_root_fields.lattice), copy(model.lattice));
   assert.equal(model.unhandled_root_fields.vendor, 42);
   assert.deepEqual(model.elements, []);
-  assert.ok(model.kasuga_lib.bones.every(b => !b.components.ik));
-  assert.ok(h.groups.every(g => !g.kasuga_components.ik));
-  h.groups.forEach(g => { g.kasuga_bone = {}; }); h.project.kasuga_metadata = {};
+  assert.ok(model.lattice.bones.every(b => !b.components.ik));
+  assert.ok(h.groups.every(g => !g.lattice_components.ik));
+  h.groups.forEach(g => { g.lattice_bone = {}; }); h.project.lattice_metadata = {};
   h.api.hydrate(copy(core.readExtension(model, "bbmodel")), "bbmodel");
   assert.deepEqual(h.errors, []);
   assert.deepEqual(copy(h.api.capture()), first);
   const savedWithoutPlugin = { unhandled_root_fields: copy(model.unhandled_root_fields) };
-  assert.deepEqual(core.readExtension(savedWithoutPlugin, "bbmodel"), copy(model.kasuga_lib));
-  assert.equal(core.readExtension({ kasuga_lib: { root: true }, ...savedWithoutPlugin }, "bbmodel").root, true);
+  assert.deepEqual(core.readExtension(savedWithoutPlugin, "bbmodel"), copy(model.lattice));
+  assert.equal(core.readExtension({ lattice: { root: true }, ...savedWithoutPlugin }, "bbmodel").root, true);
   assert.throws(() => h.api.exportModel("bbmodel", { model: {}, options: { collection: true } }), /完整模型/);
   h.groups[1].export = false;
   assert.throws(() => h.api.exportModel("bbmodel", { model: {} }), /j2.*missing exported/);
@@ -290,7 +290,7 @@ test("actual hydrate never creates or name-matches replacement Groups for lib IK
   h.api.hydrate(f.data, "bbmodel");
   assert.equal(h.groups.length, count);
   assert.match(h.errors[0], /missing native Group UUID/);
-  assert.ok(h.project.kasuga_metadata.ik);
+  assert.ok(h.project.lattice_metadata.ik);
   assert.throws(() => h.api.capture(), /missing native Group UUID/);
 });
 
@@ -305,13 +305,13 @@ test("explicit authoring rebind clears hydration failure and invalid edits are a
   const f = fixture(), h = host(f.groups);
   h.groups[1].uuid = "changed-uuid";
   h.api.hydrate(f.data, "bbmodel");
-  assert.ok(h.project.kasuga_ik_hydration_error);
+  assert.ok(h.project.lattice_ik_hydration_error);
   const rebound = copy(f.ik); rebound.role_bindings.j2 = "changed-uuid";
   h.api.commitLibIk(rebound);
-  assert.equal(h.project.kasuga_ik_hydration_error, undefined);
+  assert.equal(h.project.lattice_ik_hydration_error, undefined);
   assert.equal(h.api.capture().ik.role_bindings.j2, "changed-uuid");
   assert.equal(h.edits.length, 1);
-  assert.equal(h.edits[0].kasuga_metadata, true);
+  assert.equal(h.edits[0].lattice_metadata, true);
   const before = copy(h.api.capture());
   const invalid = copy(rebound); invalid.asset.chains[0].links[2].min = 200;
   assert.throws(() => h.api.commitLibIk(invalid), /min\/max/);
@@ -321,7 +321,7 @@ test("explicit authoring rebind clears hydration failure and invalid edits are a
 
 test("six-joint authoring creates one native empty goal and includes it in Undo", () => {
   const f = fixture(), h = host(f.groups.slice(0, 7));
-  h.groups.forEach(g => { g.kasuga_bone = {}; });
+  h.groups.forEach(g => { g.lattice_bone = {}; });
   h.api.createLibIk();
   h.dialogs[0].onConfirm({id: "created_arm", base: h.groups[0].uuid, tip: h.groups[6].uuid, goal: ""});
   assert.deepEqual(h.errors, []);
@@ -332,13 +332,13 @@ test("six-joint authoring creates one native empty goal and includes it in Undo"
   assert.equal(h.edits[0].groups.length, 8);
   assert.equal(h.edits[0].outliner, true);
   assert.equal(h.api.capture().ik.asset.chains[0].links.length, 6);
-  assert.ok(h.groups.every(g => !g.kasuga_components.ik));
+  assert.ok(h.groups.every(g => !g.lattice_components.ik));
 });
 
 test("checked-in six-hinge bbmodel is a real export with the same root and backup asset", () => {
   const model = JSON.parse(fs.readFileSync(require.resolve("../examples/ik-six-hinge.bbmodel"), "utf8"));
-  assert.deepEqual(model.unhandled_root_fields.kasuga_lib, model.kasuga_lib);
-  assert.equal(core.validate(model.kasuga_lib), model.kasuga_lib);
+  assert.deepEqual(model.unhandled_root_fields.lattice, model.lattice);
+  assert.equal(core.validate(model.lattice), model.lattice);
   const groups = model.groups.map(g => ({ ...g, children: [] }));
   const byId = new Map(groups.map(g => [g.uuid, g]));
   const link = (entries, parent) => entries.forEach(entry => {
@@ -349,11 +349,11 @@ test("checked-in six-hinge bbmodel is a real export with the same root and backu
   });
   link(model.outliner);
   const h = host(groups);
-  h.api.hydrate(model.kasuga_lib, "bbmodel");
+  h.api.hydrate(model.lattice, "bbmodel");
   assert.deepEqual(h.errors, []);
   const exported = { elements: copy(model.elements) };
   h.api.exportModel("bbmodel", {model: exported});
-  assert.deepEqual(copy(exported.kasuga_lib.ik), model.kasuga_lib.ik);
+  assert.deepEqual(copy(exported.lattice.ik), model.lattice.ik);
   assert.deepEqual(exported.elements, model.elements);
 });
 
@@ -387,7 +387,7 @@ test("authoring form commits independent role, axis, limit, offset, mask and sol
   assert.equal(result.role_bindings.shoulder, f.groups[0].uuid);
   assert.equal(result.role_bindings.j1, undefined);
   assert.deepEqual(copy(result.asset.chains[0].effector_offset), f.asset.chains[0].effector_offset);
-  assert.equal(f.groups[0].kasuga_bone.ik_role, "shoulder");
+  assert.equal(f.groups[0].lattice_bone.ik_role, "shoulder");
 });
 
 function secondSkeleton() {
@@ -395,7 +395,7 @@ function secondSkeleton() {
   groups.forEach(g => { g.uuid = g.uuid.replace(/^1/, "2"); g.name += "_second"; });
   return groups;
 }
-const describe = g => ({id: g.uuid, name: g.name, ik_role: g.kasuga_bone?.ik_role});
+const describe = g => ({id: g.uuid, name: g.name, ik_role: g.lattice_bone?.ik_role});
 const chainRows = root => root.querySelectorAll("li").filter(n => n.className.includes("kasuga-ik-chain"));
 
 test("multi-chain append unions roles and exact UUID bindings without stealing names", () => {
@@ -425,18 +425,18 @@ test("deleting a chain keeps its target and goal role while reclaiming its drive
     [...roles.slice(0, 7).map(r => r + "_2"), "goal", "goal_2"].sort());
   assert.deepEqual(Object.keys(captured.role_bindings).sort(), captured.asset.roles.slice().sort());
   assert.equal(captured.role_bindings.goal, f.groups[7].uuid);
-  assert.ok(f.groups.slice(0, 7).every(g => g.kasuga_bone.ik_role === undefined));
-  assert.equal(f.groups[7].kasuga_bone.ik_role, "goal");
-  assert.ok(second.every(g => g.kasuga_bone.ik_role));
+  assert.ok(f.groups.slice(0, 7).every(g => g.lattice_bone.ik_role === undefined));
+  assert.equal(f.groups[7].lattice_bone.ik_role, "goal");
+  assert.ok(second.every(g => g.lattice_bone.ik_role));
   // The orphaned goal can be attached to the surviving chain.
   const reattached = copy(captured);
   reattached.asset.chains[0].target_id = "arm_goal";
   core.hydrateIk(reattached, [...f.groups, ...second]);
   assert.deepEqual(core.captureIk(reattached.asset, [...f.groups, ...second]), reattached);
   h.api.commitLibIk(core.removeIkChain(captured, "second"));
-  assert.equal(h.project.kasuga_metadata.ik, undefined);
+  assert.equal(h.project.lattice_metadata.ik, undefined);
   assert.equal(h.api.capture().ik, undefined);
-  assert.ok(h.groups.every(g => g.kasuga_bone.ik_role === undefined));
+  assert.ok(h.groups.every(g => g.lattice_bone.ik_role === undefined));
   assert.equal(h.edits.length, 3);
 });
 
@@ -454,8 +454,8 @@ test("third chain survives removing the middle chain with an exact role union", 
   assert.deepEqual(removed.asset.roles,[...roles,"goal_2",...roles.map(r=>r+"_3")]);
   assert.deepEqual(Object.keys(removed.role_bindings).sort(),removed.asset.roles.slice().sort());
   assert.deepEqual(core.captureIk(removed.asset,groups),removed);
-  assert.ok(second.slice(0,7).every(g=>g.kasuga_bone.ik_role===undefined));
-  assert.equal(second[7].kasuga_bone.ik_role,"goal_2");
+  assert.ok(second.slice(0,7).every(g=>g.lattice_bone.ik_role===undefined));
+  assert.equal(second[7].lattice_bone.ik_role,"goal_2");
 });
 
 test("shared goal bindings survive deletion and shared driven joints remain forbidden", () => {
@@ -488,7 +488,7 @@ test("lib IK panel drops the DLS heading and mounts the preview toggle row", () 
   h.api.syncLibIkPreviewRow();
   assert.equal(input.disabled, true);
   assert.equal(input.checked, false);
-  h.project.kasuga_metadata = { ik: f.ik };
+  h.project.lattice_metadata = { ik: f.ik };
   h.api.syncLibIkPreviewRow();
   assert.equal(input.disabled, false);
   const filled = new Node("section"); assert.equal(h.api.renderLibIk(filled), true);
@@ -498,7 +498,7 @@ test("lib IK panel drops the DLS heading and mounts the preview toggle row", () 
 
 test("empty and multi-chain panels build the native tree and expand only the appended chain", () => {
   const f = fixture(), second = secondSkeleton().slice(0,7), h = host([...f.groups, ...second]);
-  h.groups.forEach(g => { g.kasuga_bone = {}; });
+  h.groups.forEach(g => { g.lattice_bone = {}; });
   const empty = new Node("section");
   assert.equal(h.api.renderLibIk(empty), false);
   assert.equal(chainRows(empty).length, 0);
@@ -543,11 +543,11 @@ test("multi-chain bbmodel exports retain both native backups and hydrate by UUID
   const f = fixture(), second = secondSkeleton(), groups = [...f.groups,...second], h = host(groups, {ik:f.ik});
   h.api.commitLibIk(core.appendIkChain(f.ik, second.slice(0,7).map(describe), describe(second[7]), "second"));
   const model = {elements:[], unhandled_root_fields:{vendor:42}}; h.api.exportModel("bbmodel", {model});
-  const saved = copy(model); assert.deepEqual(saved.kasuga_lib, saved.unhandled_root_fields.kasuga_lib);
-  assert.equal(core.validate(saved.kasuga_lib), saved.kasuga_lib);
-  const fresh = host(groups.map(g => ({...g,kasuga_bone:{}})));
+  const saved = copy(model); assert.deepEqual(saved.lattice, saved.unhandled_root_fields.lattice);
+  assert.equal(core.validate(saved.lattice), saved.lattice);
+  const fresh = host(groups.map(g => ({...g,lattice_bone:{}})));
   fresh.api.hydrate(core.readExtension(saved,"bbmodel"),"bbmodel"); assert.deepEqual(fresh.errors,[]);
-  assert.deepEqual(copy(fresh.api.capture().ik), saved.kasuga_lib.ik);
+  assert.deepEqual(copy(fresh.api.capture().ik), saved.lattice.ik);
 });
 
 test("outliner reuses scoped host CSS through imports and layers with nested CSSStyleRules", () => {
@@ -583,7 +583,7 @@ test("coordinate gesture commits multiple changes in exactly one Undo transactio
   const resource=h.api.mountCoordinateToolbar(parent,"TCP",()=>draft.asset.chains[0].effector_offset.position,
     value=>{draft.asset.chains[0].effector_offset.position=copy(value)},{panel:h.panel,transaction});
   resource.sliders[0].onBefore();resource.sliders[0].change(n=>n+1);resource.sliders[0].change(n=>n+2);resource.sliders[0].onAfter();
-  assert.equal(h.edits.length,1);assert.equal(h.edits[0].kasuga_metadata,true);
+  assert.equal(h.edits.length,1);assert.equal(h.edits[0].lattice_metadata,true);
   assert.deepEqual(copy(h.api.capture().ik.asset.chains[0].effector_offset.position),[4,2,3]);
   resource.dispose();
 });
@@ -639,20 +639,20 @@ test("chain length is authored data: 1 to 32 hinges validate, export and only ch
     for (let i = 0; i < count; i++) {
       const name = "h" + (i + 1), group = {
         uuid: "60000000-0000-4000-8000-" + String(i + 1).padStart(12, "0"), name, origin: [0, i * 8, 0],
-        rotation: [0, 0, 0], export: true, children: [], kasuga_bone: { ik_role: name }, kasuga_components: {},
+        rotation: [0, 0, 0], export: true, children: [], lattice_bone: { ik_role: name }, lattice_components: {},
       };
       if (i > 0) { group.parent = groups[i - 1]; groups[i - 1].children.push(group); }
       groups.push(group); hinges.push(name);
     }
     const tip = { uuid: "70000000-0000-4000-8000-000000000001", name: "tip_long", origin: [0, count * 8, 0],
-      rotation: [0, 0, 0], export: true, children: [], kasuga_bone: { ik_role: "tip_long" }, kasuga_components: {} };
+      rotation: [0, 0, 0], export: true, children: [], lattice_bone: { ik_role: "tip_long" }, lattice_components: {} };
     tip.parent = groups[count - 1]; groups[count - 1].children.push(tip);
     const goal = { uuid: "70000000-0000-4000-8000-000000000002", name: "goal_long", origin: [8, count * 8, 0],
-      rotation: [0, 0, 0], export: true, children: [], kasuga_bone: { ik_role: "goal_long" }, kasuga_components: {} };
+      rotation: [0, 0, 0], export: true, children: [], lattice_bone: { ik_role: "goal_long" }, lattice_components: {} };
     groups.push(tip, goal);
     const asset = core.createIkAsset([...hinges, "tip_long", "goal_long"]);
     return { groups, asset, ik: core.captureIk(asset, groups),
-      bones: groups.map(g => ({ ...g.kasuga_bone, id: g.uuid, name: g.name, parent: g.parent?.uuid ?? null,
+      bones: groups.map(g => ({ ...g.lattice_bone, id: g.uuid, name: g.name, parent: g.parent?.uuid ?? null,
         pivot: g.origin.slice(), components: {} })) };
   };
   for (const count of [1, 5, 7, 32]) {
@@ -677,9 +677,9 @@ test("chain length is authored data: 1 to 32 hinges validate, export and only ch
   assert.deepEqual(trimmed, five.ik);
   // The removed tail keeps its Group and only loses the role tag.
   const withTail = [...five.groups, { uuid: hinge.id, name: "arm_j6", origin: [0, 0, 0], export: true,
-    children: [], kasuga_bone: { ik_role: "arm_j6" }, kasuga_components: {} }];
+    children: [], lattice_bone: { ik_role: "arm_j6" }, lattice_components: {} }];
   core.hydrateIk(trimmed, withTail);
-  assert.equal(withTail.at(-1).kasuga_bone.ik_role, undefined);
+  assert.equal(withTail.at(-1).lattice_bone.ik_role, undefined);
   const single = longFixture(1).ik;
   assert.throws(() => core.removeIkChainLink(single, "arm"), /at least one HINGE/);
   const wideFixture = longFixture(32), wide = wideFixture.ik;
@@ -697,13 +697,13 @@ test("an IK target exists without a chain, exports, and can be attached later", 
   assert.deepEqual(next.asset.targets.map((t) => [t.id, t.source_role]),
     [["arm_goal", "goal"], ["arm_goal_2", "arm_goal"]]);
   assert.equal(next.role_bindings.arm_goal, goal.id);
-  const groups = f.groups.map((g) => ({ ...g, kasuga_bone: { ...g.kasuga_bone } }));
+  const groups = f.groups.map((g) => ({ ...g, lattice_bone: { ...g.lattice_bone } }));
   groups.push({ uuid: goal.id, name: goal.name, parent: null, origin: [0, 0, 0], children: [],
-    kasuga_bone: { ik_role: "arm_goal" }, kasuga_components: {} });
+    lattice_bone: { ik_role: "arm_goal" }, lattice_components: {} });
   // The unreferenced target is legal and round trips through the codec.
   assert.deepEqual(core.captureIk(next.asset, groups), next);
   const model = { elements: [] };
-  const data = { version: 1, bones: groups.map((g) => ({ ...g.kasuga_bone, id: g.uuid, name: g.name,
+  const data = { version: 1, bones: groups.map((g) => ({ ...g.lattice_bone, id: g.uuid, name: g.name,
     parent: g.parent?.uuid ?? null, pivot: g.origin.slice(), components: {} })), emitters: [], lights: [], bindings: [], ik: next };
   core.attachExtension(model, data, "bbmodel");
   const reread = core.readExtension(model, "bbmodel");
@@ -1020,9 +1020,9 @@ test("imported multi-axis and translation dof assets restore panel state and rou
   assert.deepEqual(capturedLink.dof.rotation.x, { state: "LIMITED", min: -15, max: 45 });
   const model = { elements: [] };
   h.api.exportModel("bbmodel", { model });
-  assert.deepEqual(copy(model.kasuga_lib.ik.asset.chains[0].links[0].dof.translation), translation);
-  assert.deepEqual(copy(model.unhandled_root_fields.kasuga_lib.ik.asset.chains[0].links[0].dof.translation), translation);
-  const fresh = host(f.groups.map((g) => ({ ...g, kasuga_bone: {} })));
+  assert.deepEqual(copy(model.lattice.ik.asset.chains[0].links[0].dof.translation), translation);
+  assert.deepEqual(copy(model.unhandled_root_fields.lattice.ik.asset.chains[0].links[0].dof.translation), translation);
+  const fresh = host(f.groups.map((g) => ({ ...g, lattice_bone: {} })));
   fresh.api.hydrate(core.readExtension(model, "bbmodel"), "bbmodel");
   assert.deepEqual(fresh.errors, []);
   assert.deepEqual(copy(fresh.api.capture()), captured);

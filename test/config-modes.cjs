@@ -234,7 +234,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
           };
           const tip = new Group({ name: unique(`${rod.name}_杆端`), origin: tipPosition.slice() }).addTo(rod).init();
           const target = new Group({ name: unique(`${rod.name}_IK目标`), origin: tipPosition.slice() }).init();
-          tip.kasuga_components = {
+          tip.lattice_components = {
             ik: {
               target: target.uuid,
               links: [{ bone: rod.uuid }],
@@ -356,14 +356,14 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       assert.equal(await page.evaluate(() => Modes.id), "kasuga_physics_mode");
       const before = await page.evaluate(() =>
         Group.multi_selected.map((g) =>
-          g.kasuga_components.physics.position.slice(),
+          g.lattice_components.physics.position.slice(),
         ),
       );
       await caption("拖动刚体位置手柄：批量更新局部参数；撤销一次恢复整批");
       await dragHandle(1, 0, -35);
       const after = await page.evaluate(() =>
         Group.multi_selected.map((g) =>
-          g.kasuga_components.physics.position.slice(),
+          g.lattice_components.physics.position.slice(),
         ),
       );
       assert.notDeepEqual(
@@ -379,7 +379,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       assert.deepEqual(
         await page.evaluate(() =>
           Group.multi_selected.map((g) =>
-            g.kasuga_components.physics.position.slice(),
+            g.lattice_components.physics.position.slice(),
           ),
         ),
         before,
@@ -390,7 +390,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       if (!fixtureRoot) {
         await dragHandle(1, 0, -70);
         const farther = await page.evaluate(() => Group.multi_selected.map((g) =>
-          g.kasuga_components.physics.position.slice()));
+          g.lattice_components.physics.position.slice()));
         const ratio = (farther[0][1] - before[0][1]) / (after[0][1] - before[0][1]);
         assert.ok(ratio > 1.6 && ratio < 2.5,
           `doubling the mouse distance must scale the movement, got ${ratio}`);
@@ -399,7 +399,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       }
       const cancelledStart = await page.evaluate(() =>
         Group.multi_selected.map((g) =>
-          g.kasuga_components.physics.position.slice(),
+          g.lattice_components.physics.position.slice(),
         ),
       );
       const cancelHandle = await projectObject("handle", "", 0);
@@ -413,7 +413,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       assert.deepEqual(
         await page.evaluate(() =>
           Group.multi_selected.map((g) =>
-            g.kasuga_components.physics.position.slice(),
+            g.lattice_components.physics.position.slice(),
           ),
         ),
         cancelledStart,
@@ -477,7 +477,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
     });
     assert.equal(
       await page.evaluate(
-        () => Locator.selected[0].kasuga_emitter.particle.color,
+        () => Locator.selected[0].lattice_emitter.particle.color,
       ),
       "#22aaff",
     );

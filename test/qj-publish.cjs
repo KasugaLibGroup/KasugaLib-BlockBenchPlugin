@@ -6,6 +6,6 @@ const {chromium}=require('playwright');const fs=require('fs'),path=require('path
  await page.waitForTimeout(1500);await page.screenshot({path:path.join(root,'before-save.png')});
  const model=await page.evaluate(()=>{Modes.options.edit.select();for(const l of Locator.all.filter(l=>l.name.startsWith('qj_steam_'))){l.select();BarItems.kasuga_edit_emitter.click();Dialog.open.setFormValues({rate:72,size:2.8});Dialog.open.confirm();}return Codecs.project.compile({raw:true})});
  fs.writeFileSync(path.join(root,'qj_bogey_main.bbmodel'),JSON.stringify(model));
- writeLivePack(fs,path,{directory:path.join(root,'game/resourcepacks/kasuga_live'),resource:'qj_demo:models/qj_bogey_main.bbmodel'},model);
+ writeLivePack(fs,path,{directory:path.join(root,'game/resourcepacks/lattice_live'),resource:'qj_demo:models/qj_bogey_main.bbmodel'},model);
  await page.evaluate(()=>{Modes.options.animate.select();Animation.all[0].select();Timeline.setTime(0.5);Animator.preview();KasugaModelComponents.startPreview()});await page.waitForTimeout(1500);await page.screenshot({path:path.join(root,'after-save.png')});console.log('QJ model saved and live pack published');
 }finally{await browser.close()}})().catch(e=>{console.error(e);process.exitCode=1});

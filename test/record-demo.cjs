@@ -84,10 +84,10 @@ const steps = [
     // Start with the bundled geometry but no IK/physics, leaving the original fixture untouched.
     const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "../examples/rig.bbmodel"), "utf8"));
     for (const group of fixture.groups) {
-      group.kasuga_components = {};
+      group.lattice_components = {};
       if (group.name === "tail") group.rotation = [0, 0, -35];
     }
-    for (const b of fixture.kasuga_lib.bones) {
+    for (const b of fixture.lattice.bones) {
       b.components = {};
       if (b.name === "tail") b.rotation = [0, 0, -35];
     }
@@ -139,8 +139,8 @@ const steps = [
           name: "tip_IK目标",
           origin: end.mesh.getWorldPosition(new THREE.Vector3()).toArray(),
         }).init();
-        end.kasuga_components = {
-          ...end.kasuga_components,
+        end.lattice_components = {
+          ...end.lattice_components,
           ik: {
             target: target.uuid,
             links: [
@@ -154,7 +154,7 @@ const steps = [
         };
         Canvas.updateAll();
         KasugaModelComponents.refreshConfig(true);
-        return { links: end.kasuga_components.ik.links.length };
+        return { links: end.lattice_components.ik.links.length };
       });
       assert.equal(seeded.links, 2);
     });
@@ -178,7 +178,7 @@ const steps = [
       assert.ok(await page.evaluate(() => KasugaModelComponents.preview));
       const error = await page.evaluate(() => {
         const end = Group.all.find((g) => g.name === "tip"),
-          target = Group.all.find((g) => g.uuid === end.kasuga_components.ik.target);
+          target = Group.all.find((g) => g.uuid === end.lattice_components.ik.target);
         return end.mesh.getWorldPosition(new THREE.Vector3()).distanceTo(
           target.mesh.getWorldPosition(new THREE.Vector3()));
       });
@@ -189,7 +189,7 @@ const steps = [
       await selectBone("tail");
       await click(action("physics-mode"));
       await click(action("enable-physics"));
-      assert.ok(await page.evaluate(() => Group.all.find((g) => g.name === "tail").kasuga_components.physics));
+      assert.ok(await page.evaluate(() => Group.all.find((g) => g.name === "tail").lattice_components.physics));
     });
     await chapter(5, async () => {
       await click(page.locator('[data-field="mass"] input[type="number"]'));
@@ -197,7 +197,7 @@ const steps = [
       await click(page.locator('[data-field="angular_damping"] input[type="number"]'));
       await page.locator('[data-field="angular_damping"] input[type="number"]').fill("0.35");
       await click(action("preview"));
-      assert.equal(await page.evaluate(() => Group.all.find((g) => g.name === "tail").kasuga_components.physics.mass), 2);
+      assert.equal(await page.evaluate(() => Group.all.find((g) => g.name === "tail").lattice_components.physics.mass), 2);
     });
     await chapter(6, async () => {
       await click(action("preview"));
@@ -206,11 +206,11 @@ const steps = [
       await click(page.locator('[data-field="mass"] input[type="number"]'));
       await page.locator('[data-field="mass"] input[type="number"]').fill("3");
       await click(action("apply")); await pause(1000);
-      assert.ok(await page.evaluate(() => Group.multi_selected.every((g) => g.kasuga_components.physics.mass === 3)));
+      assert.ok(await page.evaluate(() => Group.multi_selected.every((g) => g.lattice_components.physics.mass === 3)));
       await click(page.locator('#menu_bar > li').filter({ hasText: /^编辑$/ }));
       await click(page.locator('.contextMenu li[menu_item="undo"]'));
       await pause(700);
-      assert.equal(await page.evaluate(() => Group.all.find((g) => g.name === "tail").kasuga_components.physics.mass), 2);
+      assert.equal(await page.evaluate(() => Group.all.find((g) => g.name === "tail").lattice_components.physics.mass), 2);
     });
     await chapter(7, async () => {
       const id = await page.evaluate(() => Locator.all.find((l) => l.name === "exhaust").uuid);
@@ -234,9 +234,9 @@ const steps = [
     await chapter(9, async () => {
       await click(action("preview"));
       await click(page.locator('#panel_kasuga_components details').filter({ has: page.locator('summary', { hasText: "保存后同步到游戏" }) }).locator('summary'));
-      await page.evaluate(() => { document.getElementById("tutorial-subtitle").textContent = "保存工程 → 桌面版设置同步目录与资源 ID → 游戏执行 /kasuga_models live start → 开启保存后自动同步。网页版可编辑与预览，自动同步需桌面文件权限。"; });
+      await page.evaluate(() => { document.getElementById("tutorial-subtitle").textContent = "保存工程 → 桌面版设置同步目录与资源 ID → 游戏执行 /lattice_models live start → 开启保存后自动同步。网页版可编辑与预览，自动同步需桌面文件权限。"; });
       const saved = await page.evaluate(() => Codecs.project.compile({ raw: true }));
-      assert.ok(saved.kasuga_lib.bones.some((b) => b.components.ik));
+      assert.ok(saved.lattice.bones.some((b) => b.components.ik));
       fs.writeFileSync(path.join(output, "tutorial-result.bbmodel"), JSON.stringify(saved, null, 2));
     });
     assert.deepEqual(errors, []);

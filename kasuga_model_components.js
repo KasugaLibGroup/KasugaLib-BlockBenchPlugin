@@ -39,7 +39,7 @@
   // New lib IK is a model-level asset. Legacy components.ik remains independent.
   const IK_MASK = ["px", "py", "pz", "rx", "ry", "rz"];
   const IK_SOLVER = {
-    algorithm: "kasuga:dls", position_tolerance: 0.16, orientation_tolerance: 0.57,
+    algorithm: "lattice:dls", position_tolerance: 0.16, orientation_tolerance: 0.57,
     max_rotation_step: 10, total_step_budget: 2048, iterations: 64, damping: 0.1,
     max_translation_step: 1, characteristic_length: 16,
     variable_scales: [1, 1, 1, 1, 1, 1], seed_strategy: "current",
@@ -1427,7 +1427,7 @@
       validatePose(c.effector_offset, `${path}.effector_offset`);
       const s = c.solver, sp = `${path}.solver`;
       objectFields(s, Object.keys(IK_SOLVER), sp);
-      if (s.algorithm !== "kasuga:dls") throw Error(`${sp}.algorithm: only kasuga:dls supported`);
+      if (s.algorithm !== "lattice:dls") throw Error(`${sp}.algorithm: only lattice:dls supported`);
       for (const key of ["position_tolerance", "orientation_tolerance", "damping", "max_translation_step", "characteristic_length"]) {
         finite(s[key], `${sp}.${key}`, Number.MIN_VALUE, 1e30);
       }
@@ -1451,7 +1451,7 @@
   function ikBonesFromGroups(groups) {
     return groups.filter(g => g.export !== false).map(g => ({
       id: g.uuid, name: g.name, parent: g.parent?.uuid ?? null, pivot: g.origin?.slice() ?? [0, 0, 0],
-      ik_role: g.kasuga_bone?.ik_role, components: clone(g.kasuga_components || {}),
+      ik_role: g.lattice_bone?.ik_role, components: clone(g.lattice_components || {}),
     }));
   }
   function captureIk(asset, groups) {
@@ -1483,9 +1483,9 @@
       if (available.get(bindings[target.source_role]).children?.length) throw Error(`ik.asset.targets.${target.id}.source_role: goal Group must be empty`);
     // Commit only after the complete UUID table and current hierarchy have passed.
     for (const group of groups) {
-      group.kasuga_bone = { ...group.kasuga_bone };
-      delete group.kasuga_bone.ik_role;
-      if (roles.has(group.uuid)) group.kasuga_bone.ik_role = roles.get(group.uuid);
+      group.lattice_bone = { ...group.lattice_bone };
+      delete group.lattice_bone.ik_role;
+      if (roles.has(group.uuid)) group.lattice_bone.ik_role = roles.get(group.uuid);
     }
     return clone(ik);
   }
@@ -1501,13 +1501,13 @@
   }
   function validate(data) {
     if (!data || data.version !== 1)
-      throw Error("kasuga_lib.version: only version 1 is editable");
+      throw Error("lattice.version: only version 1 is editable");
     if (
       !Array.isArray(data.bones) ||
       !Array.isArray(data.emitters) ||
       !Array.isArray(data.bindings)
     )
-      throw Error("kasuga_lib: bones, bindings and emitters must be arrays");
+      throw Error("lattice: bones, bindings and emitters must be arrays");
     if (data.ik !== undefined) validateIk(data.ik, data.bones);
     const bones = new Map(),
       names = new Set(),
@@ -1892,9 +1892,9 @@
       fileSystem.mkdirSync(pathModule.dirname(destination), {
         recursive: true,
       });
-      const temporary = destination + ".kasuga-tmp";
+      const temporary = destination + ".lattice-tmp";
       // The temporary path itself must pass the same symlink checks.
-      resolve(relative + ".kasuga-tmp");
+      resolve(relative + ".lattice-tmp");
       try {
         fileSystem.writeFileSync(temporary, content);
         fileSystem.renameSync(temporary, destination);
@@ -1917,7 +1917,7 @@
           2,
         ),
       );
-    const proxyPath = "assets/kasuga_live/models/model_proxy.json",
+    const proxyPath = "assets/lattice_live/models/model_proxy.json",
       proxyFile = resolve(proxyPath),
       proxy = fileSystem.existsSync(proxyFile)
         ? JSON.parse(fileSystem.readFileSync(proxyFile, "utf8"))
@@ -1934,7 +1934,7 @@
     );
     atomicWrite(proxyPath, JSON.stringify(proxy, null, 2));
     atomicWrite(
-      ".kasuga-sync.json",
+      ".lattice-sync.json",
       JSON.stringify({
         version: 1,
         resource: config.resource,
@@ -2041,15 +2041,15 @@
   function attachExtension(model, data, kind) {
     const destination =
       kind === "bedrock" ? model["minecraft:geometry"][0] : model;
-    destination.kasuga_lib = clone(data);
+    destination.lattice = clone(data);
     if (kind === "bbmodel" && data.ik) {
-      model.unhandled_root_fields = { ...model.unhandled_root_fields, kasuga_lib: clone(data) };
+      model.unhandled_root_fields = { ...model.unhandled_root_fields, lattice: clone(data) };
     }
     return model;
   }
   function readExtension(model, kind) {
     const destination = kind === "bedrock" ? model["minecraft:geometry"]?.[0] : model;
-    return destination?.kasuga_lib ?? model.unhandled_root_fields?.kasuga_lib;
+    return destination?.lattice ?? model.unhandled_root_fields?.lattice;
   }
   // Unit profile along local +Y: a flat, rounded root at -1 and a pointed tail at +1.
   // Keep the endpoints unchanged so viewport picking and all drag transforms retain their frame.
@@ -2103,24 +2103,24 @@
       ...groupList().map((g) => [g.uuid, g.name]),
     ]);
   function capture(includeIk = true) {
-    if (includeIk && Project.kasuga_ik_hydration_error) throw Error(Project.kasuga_ik_hydration_error);
+    if (includeIk && Project.lattice_ik_hydration_error) throw Error(Project.lattice_ik_hydration_error);
     const groups = groupList().filter((g) => g.export !== false),
       ids = new Set(groups.map((g) => g.uuid));
     const bones = groups.map((g) => ({
-      ...clone(g.kasuga_bone || {}),
+      ...clone(g.lattice_bone || {}),
       id: g.uuid,
       name: g.name,
       parent: ids.has(g.parent?.uuid) ? g.parent.uuid : null,
       pivot: g.origin.slice(),
       rotation: g.rotation.slice(),
-      components: clone(g.kasuga_components || {}),
+      components: clone(g.lattice_components || {}),
     }));
     const emitters = locatorList()
-      .filter((l) => l.kasuga_emitter?.particle && l.export !== false)
+      .filter((l) => l.lattice_emitter?.particle && l.export !== false)
       .map((l) => {
         const parent = sourceGroup(l);
         return {
-          ...clone(l.kasuga_emitter),
+          ...clone(l.lattice_emitter),
           id: l.uuid,
           name: l.name,
           bone: parent?.uuid ?? null,
@@ -2128,23 +2128,23 @@
           rotation: l.rotation.slice(),
         };
       });
-    const lights = locatorList().filter((node) => node.kasuga_light?.type && node.export !== false).map((node) => ({
-      ...clone(node.kasuga_light), id: node.uuid, name: node.name,
+    const lights = locatorList().filter((node) => node.lattice_light?.type && node.export !== false).map((node) => ({
+      ...clone(node.lattice_light), id: node.uuid, name: node.name,
       bone: sourceGroup(node)?.uuid ?? null,
       position: sub(node.position, sourceGroup(node)?.origin ?? [0, 0, 0]),
       rotation: node.rotation.slice(),
     }));
     const data = {
-      ...clone(Project.kasuga_metadata || {}),
-      version: Project.kasuga_metadata?.version ?? 1,
+      ...clone(Project.lattice_metadata || {}),
+      version: Project.lattice_metadata?.version ?? 1,
       bones,
       emitters,
       lights,
       bindings: [],
     };
     if (!includeIk) delete data.ik;
-    if (includeIk && Project.kasuga_metadata?.ik) {
-      data.ik = captureIk(Project.kasuga_metadata.ik.asset, groupList());
+    if (includeIk && Project.lattice_metadata?.ik) {
+      data.ik = captureIk(Project.lattice_metadata.ik.asset, groupList());
       // Do not collapse a missing/non-exported parent into a root for new IK.
       for (const b of data.bones) b.parent = groupList().find(g => g.uuid === b.id).parent?.uuid ?? null;
     }
@@ -2155,7 +2155,7 @@
       data.emitters.length ||
       data.lights.length ||
       data.bones.some((b) => Object.keys(b.components).length) ||
-      Object.keys(Project.kasuga_metadata || {}).length
+      Object.keys(Project.lattice_metadata || {}).length
     );
   }
   function report(error) {
@@ -2178,11 +2178,11 @@
   function saveNode(node, property, value, label) {
     stopPreview();
     const data = capture();
-    if (property === "kasuga_components")
+    if (property === "lattice_components")
       data.bones.find((b) => b.id === node.uuid).components = clone(value);
     else
       Object.assign(
-        (property === "kasuga_light" ? data.lights : data.emitters).find((e) => e.id === node.uuid),
+        (property === "lattice_light" ? data.lights : data.emitters).find((e) => e.id === node.uuid),
         value,
       );
     validate(data);
@@ -2195,9 +2195,9 @@
   }
   function hydrate(data, kind) {
     stopPreview();
-    delete Project.kasuga_ik_hydration_error;
+    delete Project.lattice_ik_hydration_error;
     data = clone(data);
-    Project.kasuga_metadata = clone(data);
+    Project.lattice_metadata = clone(data);
     try {
       if (data.ik && Array.isArray(data.bones)) {
         const roles = new Map(Object.entries(data.ik.role_bindings || {}).map(([role, uuid]) => [uuid, role]));
@@ -2211,11 +2211,11 @@
         hydrateIk(data.ik, groupList());
       }
     } catch (error) {
-      if (data.ik) Project.kasuga_ik_hydration_error = error.message;
+      if (data.ik) Project.lattice_ik_hydration_error = error.message;
       report(error);
       return;
     }
-    Project.kasuga_metadata = clone(data);
+    Project.lattice_metadata = clone(data);
     const mapping = new Map(),
       available = groupList().slice();
     for (const b of data.bones) {
@@ -2233,20 +2233,20 @@
       mapping.set(b.id, g);
     }
     const remap = (id) => mapping.get(id)?.uuid ?? id;
-    for (const diamond of Project.kasuga_metadata.diamonds || []) {
+    for (const diamond of Project.lattice_metadata.diamonds || []) {
       diamond.first = remap(diamond.first);
       diamond.second = remap(diamond.second);
     }
     for (const b of data.bones) {
       const g = mapping.get(b.id);
-      g.kasuga_bone = clone(b);
+      g.lattice_bone = clone(b);
       if (data.ik) {
-        delete g.kasuga_bone.ik_role;
+        delete g.lattice_bone.ik_role;
         const role = Object.keys(data.ik.role_bindings).find(role => data.ik.role_bindings[role] === g.uuid);
-        if (role !== undefined) g.kasuga_bone.ik_role = role;
+        if (role !== undefined) g.lattice_bone.ik_role = role;
       }
-      g.kasuga_components = clone(b.components || {});
-      const c = g.kasuga_components;
+      g.lattice_components = clone(b.components || {});
+      const c = g.lattice_components;
       if (c.ik) {
         c.ik.target = remap(c.ik.target);
         c.ik.links.forEach((l) => (l.bone = remap(l.bone)));
@@ -2278,14 +2278,14 @@
         l = new Locator({ name: e.name, position, rotation: e.rotation }, e.id)
           .addTo(parent || "root")
           .init();
-      l.kasuga_emitter = clone(e);
+      l.lattice_emitter = clone(e);
     }
     for (const light of data.lights || []) {
       const parent = mapping.get(light.bone);
       let node = locatorList().find((entry) => entry.uuid === light.id);
       if (!node) node = new Locator({name: light.name || "light", position: add(light.position, parent?.origin ?? [0, 0, 0]),
         rotation: light.rotation}, light.id).addTo(parent || "root").init();
-      node.kasuga_light = clone(light);
+      node.lattice_light = clone(light);
     }
     Canvas.updateAll();
   }
@@ -2295,10 +2295,10 @@
     if (!active(data)) return;
     if (data.version !== 1) {
       if (kind === "bedrock")
-        event.model["minecraft:geometry"][0].kasuga_lib = clone(
-          Project.kasuga_metadata,
+        event.model["minecraft:geometry"][0].lattice = clone(
+          Project.lattice_metadata,
         );
-      else event.model.kasuga_lib = clone(Project.kasuga_metadata);
+      else event.model.lattice = clone(Project.lattice_metadata);
       return;
     }
     if (event.options?.collection_only || event.options?.collection)
@@ -2445,7 +2445,7 @@
     }
   }
   function currentField(bone, key, fallback) {
-    const c = bone.kasuga_components?.[configMode];
+    const c = bone.lattice_components?.[configMode];
     if (key === "parent_group")
       return bone.parent instanceof Group ? bone.parent.uuid : "";
     if (key === "pivot") return bone.origin.slice();
@@ -2465,22 +2465,22 @@
   }
   let committingLibIk = false;
   function commitLibIk(ik, undoOpen = false, options = {}) {
-    const candidates = groupList().map(g => ({ ...g, kasuga_bone: clone(g.kasuga_bone || {}) }));
+    const candidates = groupList().map(g => ({ ...g, lattice_bone: clone(g.lattice_bone || {}) }));
     if (ik) hydrateIk(ik, candidates);
-    else candidates.forEach(g => { delete g.kasuga_bone.ik_role; });
+    else candidates.forEach(g => { delete g.lattice_bone.ik_role; });
     const captured = ik ? captureIk(ik.asset, candidates) : undefined, data = capture(false);
     if (captured) data.ik = captured; else delete data.ik;
     data.bones = data.bones.map(b => {
       const g = candidates.find(g => g.uuid === b.id);
-      return { ...b, parent: g.parent?.uuid ?? null, ik_role: g.kasuga_bone.ik_role };
+      return { ...b, parent: g.parent?.uuid ?? null, ik_role: g.lattice_bone.ik_role };
     });
     validate(data);
     if (preview?.libIk && captured) preview.restore(); else stopPreview();
-    if (!undoOpen) Undo.initEdit({ groups: groupList().slice(), kasuga_metadata: true });
-    for (const g of groupList()) g.kasuga_bone = clone(candidates.find(c => c.uuid === g.uuid).kasuga_bone);
-    Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: captured };
-    if (!captured) delete Project.kasuga_metadata.ik;
-    delete Project.kasuga_ik_hydration_error;
+    if (!undoOpen) Undo.initEdit({ groups: groupList().slice(), lattice_metadata: true });
+    for (const g of groupList()) g.lattice_bone = clone(candidates.find(c => c.uuid === g.uuid).lattice_bone);
+    Project.lattice_metadata = { ...Project.lattice_metadata, ik: captured };
+    if (!captured) delete Project.lattice_metadata.ik;
+    delete Project.lattice_ik_hydration_error;
     committingLibIk = options.refresh === false;
     try { if (options.finishUndo !== false) Undo.finishEdit("编辑 lib IK 资产"); }
     finally { committingLibIk = false; }
@@ -2488,7 +2488,7 @@
     if (options.refresh !== false) refreshConfig(true);
   }
   const ikTreeState = new WeakMap();
-  function createLibIk(existing = Project.kasuga_metadata?.ik) {
+  function createLibIk(existing = Project.lattice_metadata?.ik) {
     const project = Project, selected = selectedBones()[0];
     const dialog = new Dialog("kasuga_lib_ik_create", {
       title: "新建 lib IK · HINGE 链 + 独立 tip",
@@ -2512,7 +2512,7 @@
         if (goal && participating.includes(goal)) throw Error("ik.target.source_role: 目标不能是链内骨骼");
         // Validate the prospective skeleton before opening an Undo edit or creating a goal.
         const goalId = goal?.uuid || guid(), goalName = goal?.name || uniqueIkName(values.id + "_goal", new Set(groupList().map(g => g.name)));
-        const describe = g => ({ id: g.uuid, name: g.name, ik_role: g.kasuga_bone?.ik_role });
+        const describe = g => ({ id: g.uuid, name: g.name, ik_role: g.lattice_bone?.ik_role });
         const next = appendIkChain(existing, participating.map(describe),
           goal ? describe(goal) : { id: goalId, name: goalName }, values.id);
         const roleById = new Map(Object.entries(next.role_bindings).map(([r, uuid]) => [uuid, r]));
@@ -2524,15 +2524,15 @@
         validate(candidate);
         stopPreview();
         const undoGroups = groupList().slice();
-        Undo.initEdit({ groups: undoGroups, outliner: true, kasuga_metadata: true });
+        Undo.initEdit({ groups: undoGroups, outliner: true, lattice_metadata: true });
         if (!goal) { goal = new Group({ name: goalName, origin: tip.origin.slice() }, goalId).init(); undoGroups.push(goal); }
         groupList().forEach(g => {
-          g.kasuga_bone = { ...g.kasuga_bone }; delete g.kasuga_bone.ik_role;
-          if (roleById.has(g.uuid)) g.kasuga_bone.ik_role = roleById.get(g.uuid);
+          g.lattice_bone = { ...g.lattice_bone }; delete g.lattice_bone.ik_role;
+          if (roleById.has(g.uuid)) g.lattice_bone.ik_role = roleById.get(g.uuid);
         });
-        Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(candidate.ik) };
+        Project.lattice_metadata = { ...Project.lattice_metadata, ik: clone(candidate.ik) };
         ikTreeState.set(Project, { selected: values.id, open: new Set([values.id]), rows: new Set() });
-        delete Project.kasuga_ik_hydration_error;
+        delete Project.lattice_ik_hydration_error;
         Undo.finishEdit("创建 lib IK HINGE 链与目标");
         Project.saved = false; dialog.hide(); refreshConfig(true); Canvas.updateAll();
       }),
@@ -2554,7 +2554,7 @@
         Undo.initEdit({
           groups: groupList().slice(),
           outliner: true,
-          kasuga_metadata: true,
+          lattice_metadata: true,
         });
         open = true;
       },
@@ -2912,7 +2912,7 @@
   function ikSelectedGizmoJoints(currentState) {
     if (!Project || configMode !== "ik") return [];
     const sync = libIkSelectionSync;
-    const ik = sync && sync.project === Project && sync.draft ? sync.draft : Project.kasuga_metadata?.ik;
+    const ik = sync && sync.project === Project && sync.draft ? sync.draft : Project.lattice_metadata?.ik;
     const selectedNode = currentState?.selectedNode ?? ikTreeState.get(Project)?.selectedNode;
     if (!ik?.asset || !ik.role_bindings || !selectedNode) return [];
     const joints = [];
@@ -3245,7 +3245,7 @@
     const container = element("section");
     root.append(container);
     const project = Project,
-      existing = Project.kasuga_metadata?.ik;
+      existing = Project.lattice_metadata?.ik;
     const draft = existing ? clone(existing) : undefined,
       a = draft?.asset;
     const state = ikTreeState.get(project) || {
@@ -3315,7 +3315,7 @@
       const savedState = nextState();
       const next = result();
       ikTreeState.set(project, savedState);
-      if (undoOpen || JSON.stringify(next) !== JSON.stringify(Project.kasuga_metadata?.ik)) commitLibIk(next, undoOpen, {refresh: false, finishUndo});
+      if (undoOpen || JSON.stringify(next) !== JSON.stringify(Project.lattice_metadata?.ik)) commitLibIk(next, undoOpen, {refresh: false, finishUndo});
       if (preview?.libIk) preview.validationError = "";
       if (libIkVue) libIkVue.status = "";
     };
@@ -3457,16 +3457,16 @@
           validate(candidate);
           stopPreview();
           const undoGroups = groupList().slice();
-          Undo.initEdit({ groups: undoGroups, outliner: true, kasuga_metadata: true });
+          Undo.initEdit({ groups: undoGroups, outliner: true, lattice_metadata: true });
           undoGroups.push(new Group({ name, origin: tip.origin?.slice?.() ?? [0, 0, 0] }, hinge.id).addTo(last).init());
           tip.addTo(groupList().find((g) => g.uuid === hinge.id));
           groupList().forEach((g) => {
-            g.kasuga_bone = { ...g.kasuga_bone };
-            delete g.kasuga_bone.ik_role;
-            if (roleById.has(g.uuid)) g.kasuga_bone.ik_role = roleById.get(g.uuid);
+            g.lattice_bone = { ...g.lattice_bone };
+            delete g.lattice_bone.ik_role;
+            if (roleById.has(g.uuid)) g.lattice_bone.ik_role = roleById.get(g.uuid);
           });
-          Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(asset) };
-          delete Project.kasuga_ik_hydration_error;
+          Project.lattice_metadata = { ...Project.lattice_metadata, ik: clone(asset) };
+          delete Project.lattice_ik_hydration_error;
           Undo.finishEdit("添加 HINGE");
           Project.saved = false;
           refreshConfig(true);
@@ -3490,16 +3490,16 @@
           candidate.ik = asset;
           validate(candidate);
           stopPreview();
-          Undo.initEdit({ groups: groupList().slice(), outliner: true, kasuga_metadata: true });
+          Undo.initEdit({ groups: groupList().slice(), outliner: true, lattice_metadata: true });
           // The removed Group stays in the model; only the role tag is reclaimed.
           tip.addTo(previous);
           groupList().forEach((g) => {
-            g.kasuga_bone = { ...g.kasuga_bone };
-            delete g.kasuga_bone.ik_role;
-            if (roleById.has(g.uuid)) g.kasuga_bone.ik_role = roleById.get(g.uuid);
+            g.lattice_bone = { ...g.lattice_bone };
+            delete g.lattice_bone.ik_role;
+            if (roleById.has(g.uuid)) g.lattice_bone.ik_role = roleById.get(g.uuid);
           });
-          Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(asset) };
-          delete Project.kasuga_ik_hydration_error;
+          Project.lattice_metadata = { ...Project.lattice_metadata, ik: clone(asset) };
+          delete Project.lattice_ik_hydration_error;
           Undo.finishEdit("删除链尾关节");
           Project.saved = false;
           refreshConfig(true);
@@ -3527,15 +3527,15 @@
           validate(candidate);
           stopPreview();
           const undoGroups = groupList().slice();
-          Undo.initEdit({ groups: undoGroups, outliner: true, kasuga_metadata: true });
+          Undo.initEdit({ groups: undoGroups, outliner: true, lattice_metadata: true });
           undoGroups.push(new Group({ name, origin: candidate.bones.find((b) => b.id === goal.id).pivot }, goal.id).init());
           groupList().forEach((g) => {
-            g.kasuga_bone = { ...g.kasuga_bone };
-            delete g.kasuga_bone.ik_role;
-            if (roleById.has(g.uuid)) g.kasuga_bone.ik_role = roleById.get(g.uuid);
+            g.lattice_bone = { ...g.lattice_bone };
+            delete g.lattice_bone.ik_role;
+            if (roleById.has(g.uuid)) g.lattice_bone.ik_role = roleById.get(g.uuid);
           });
-          Project.kasuga_metadata = { ...Project.kasuga_metadata, ik: clone(updated) };
-          delete Project.kasuga_ik_hydration_error;
+          Project.lattice_metadata = { ...Project.lattice_metadata, ik: clone(updated) };
+          delete Project.lattice_ik_hydration_error;
           Undo.finishEdit(chain ? "添加 IK 目标并挂到链" : "添加 IK 目标");
           Project.saved = false;
           refreshConfig(true);
@@ -4128,14 +4128,14 @@
             characteristic_length: "特征长度 / px",
           };
           children.push(
-            branch(key + ":solver", "求解器 · kasuga:dls", "settings", [
+            branch(key + ":solver", "求解器 · lattice:dls", "settings", [
               field(
                 "algorithm",
                 c.solver.algorithm,
                 (value) => {
                   c.solver.algorithm = value;
                 },
-                { "kasuga:dls": { name: "kasuga:dls", icon: "settings" } },
+                { "lattice:dls": { name: "lattice:dls", icon: "settings" } },
               ),
               ...Object.entries(labels).map(([k, label]) =>
                 field(label, c.solver[k], (value) => {
@@ -4382,7 +4382,7 @@
     if (!input) return;
     const active = !!preview?.libIk;
     input.checked = active;
-    input.disabled = !Project?.kasuga_metadata?.ik;
+    input.disabled = !Project?.lattice_metadata?.ik;
     if (libIkVue) libIkVue.previewActive = active;
   }
   function createLibIkPreviewRow() {
@@ -4442,7 +4442,7 @@
     root.append(hint);
     const quick = element("div", { className: "kasuga-row kasuga-quick" });
     if (configMode === "ik") {
-      const hasIk = bones.length === 1 && bones[0].kasuga_components?.ik;
+      const hasIk = bones.length === 1 && bones[0].lattice_components?.ik;
       if (!hasIk)
         disableLegacyIkCreation(
           button("一键创建 IK 目标", createIkTarget, quick, "create-ik"),
@@ -4470,7 +4470,7 @@
         }),
         quick,
         "enable-physics",
-      ).disabled = !bones.length || bones.every((b) => b.kasuga_components?.physics);
+      ).disabled = !bones.length || bones.every((b) => b.lattice_components?.physics);
       root.append(quick);
     }
     const focusLabel = element("label", { className: "kasuga-label" }),
@@ -4532,7 +4532,7 @@
     const basicFields = configMode === "ik"
       ? ["target", "root"]
       : ["shape", "size", "mass", "angular_damping"];
-    const hasExistingLegacyIk = bones.some((bone) => bone.kasuga_components?.ik),
+    const hasExistingLegacyIk = bones.some((bone) => bone.lattice_components?.ik),
       legacyIkFields = new Set([
         "target_position", "enabled", "target", "root", "iterations",
         "tolerance", "max_step", "minimum", "maximum",
@@ -4643,7 +4643,7 @@
         { className: "kasuga-hint" },
         syncConfigs.get(Project)?.enabled
           ? "保存后自动同步已开启"
-          : "同步未开启 · 游戏侧 /kasuga_models live start",
+          : "同步未开启 · 游戏侧 /lattice_models live start",
       ),
     );
     root.append(syncSection);
@@ -4673,7 +4673,7 @@
     if (!undoOpen) Undo.initEdit({ groups, outliner: !!change.fields.parent_group });
     for (const group of groups) {
       const bone = data.bones.find((b) => b.id === group.uuid);
-      group.kasuga_components = clone(bone.components || {});
+      group.lattice_components = clone(bone.components || {});
       group.origin.splice(0, 3, ...bone.pivot);
       if (change.fields.parent_group && ids.includes(group.uuid))
         group.addTo(
@@ -4731,7 +4731,7 @@
   }
   function enterConfigMode(mode) {
     configMode = mode;
-    handleMode = mode === "ik" && selectedBones()[0]?.kasuga_components?.ik
+    handleMode = mode === "ik" && selectedBones()[0]?.lattice_components?.ik
       ? "target" : "translate";
     Modes.options[`kasuga_${mode}_mode`].select();
     configPanel.folded = false;
@@ -4790,7 +4790,7 @@
       origin: tipPosition.slice(),
     }).init();
     groups.push(tip, target);
-    tip.kasuga_components = {
+    tip.lattice_components = {
       ik: { ...DEFAULT_IK, target: target.uuid, links: [{ bone: rod.uuid }] },
     };
     Undo.finishEdit("创建连杆 IK 控制点（杆端需校准）");
@@ -4804,7 +4804,7 @@
     const bones = selectedBones(), end = bones[0];
     if (bones.length !== 1 || !(end.parent instanceof Group))
       throw Error("请选择一根有父级的末端骨骼");
-    if (end.kasuga_components?.ik) throw Error("已有 IK，请直接移动目标或调整链根");
+    if (end.lattice_components?.ik) throw Error("已有 IK，请直接移动目标或调整链根");
     stopPreview();
     const data = capture();
     validate(data);
@@ -4824,7 +4824,7 @@
     Undo.initEdit({ groups, outliner: true });
     target.init();
     groups.push(target);
-    end.kasuga_components = { ...end.kasuga_components, ik };
+    end.lattice_components = { ...end.lattice_components, ik };
     Undo.finishEdit("创建 Kasuga IK 目标与祖先链");
     Project.saved = false;
     handleMode = "target";
@@ -4834,10 +4834,10 @@
       `已创建 ${name}，关联 ${links.length} 根链节。拖动彩色箭头，再点“开始预览”。`;
   }
   function editDiamonds() {
-    const project = Project, ends = groupList().filter((g) => g.kasuga_components?.ik);
+    const project = Project, ends = groupList().filter((g) => g.lattice_components?.ik);
     if (ends.length < 2) throw Error("请先为两条独立分支配置 IK");
-    const current = clone(Project.kasuga_metadata?.diamonds || []),
-      selected = selectedBones().filter((g) => g.kasuga_components?.ik),
+    const current = clone(Project.lattice_metadata?.diamonds || []),
+      selected = selectedBones().filter((g) => g.lattice_components?.ik),
       options = Object.fromEntries(ends.map((g) => [g.uuid, g.name]));
     const dialog = new Dialog({
       id: "kasuga_diamonds", title: "菱形闭环约束",
@@ -4865,8 +4865,8 @@
             iterations:result.iterations,tolerance:result.tolerance,
           });
           const data = capture(); data.diamonds = diamonds; validate(data);
-          stopPreview();Undo.initEdit({kasuga_metadata:true});
-          Project.kasuga_metadata = {...Project.kasuga_metadata,diamonds};
+          stopPreview();Undo.initEdit({lattice_metadata:true});
+          Project.lattice_metadata = {...Project.lattice_metadata,diamonds};
           Undo.finishEdit("编辑 Kasuga 菱形闭环");Project.saved=false;
           this.hide();refreshConfig(true);
         })();
@@ -4945,9 +4945,9 @@
       for (const child of selected.children)
         if (child instanceof Group) related.add(child);
       const ids = [
-        selected.kasuga_components?.ik?.target,
-        selected.kasuga_components?.physics?.parent_body,
-        ...(selected.kasuga_components?.ik?.links || []).map(
+        selected.lattice_components?.ik?.target,
+        selected.lattice_components?.physics?.parent_body,
+        ...(selected.lattice_components?.ik?.links || []).map(
           (link) => link.bone,
         ),
       ];
@@ -4973,7 +4973,7 @@
       mesh.userData = { kind: "bone", bone };
       overlay.add(mesh);
       editor.bones.push(mesh);
-      const p = bone.kasuga_components?.physics;
+      const p = bone.lattice_components?.physics;
       if (configMode === "physics" && p) {
         const body = makeMesh(
           bodyGeometry(p.shape ?? "capsule", p.size ?? [1, 4, 1]),
@@ -4992,7 +4992,7 @@
     if (configMode === "ik" && (handleMode === "target" || preview))
       controlled =
         groupList().find(
-          (g) => g.uuid === first?.kasuga_components?.ik?.target,
+          (g) => g.uuid === first?.lattice_components?.ik?.target,
         ) || first;
     editor.controlled = controlled;
     overlay.add(editor.handleRoot);
@@ -5071,7 +5071,7 @@
     }
     for (const body of editor.bodies) {
       const bone = body.userData.bone,
-        p = bone.kasuga_components.physics;
+        p = bone.lattice_components.physics;
       body.position.copy(
         bone.mesh.localToWorld(
           new THREE.Vector3().fromArray(p.position ?? [0, 4, 0]),
@@ -5091,7 +5091,7 @@
     const controlled = editor.controlled;
     if (controlled?.mesh) {
       const p =
-        configMode === "physics" ? controlled.kasuga_components?.physics : null;
+        configMode === "physics" ? controlled.lattice_components?.physics : null;
       editor.handleRoot.position.copy(
         p
           ? controlled.mesh.localToWorld(
@@ -5193,19 +5193,19 @@
     if (preview?.libIk) preview.restore(); else stopPreview();
     updateEditor();
     const physics = configMode === "physics";
-    if (physics && !bone.kasuga_components?.physics)
+    if (physics && !bone.lattice_components?.physics)
       throw Error("先启用该骨骼的刚体");
     const groups = physics ? selectedBones() : [bone],
       origin = physics
         ? bone.mesh.localToWorld(
             new THREE.Vector3().fromArray(
-              bone.kasuga_components.physics.position ?? [0, 4, 0],
+              bone.lattice_components.physics.position ?? [0, 4, 0],
             ),
           )
         : worldPoint(bone),
       normal = new THREE.Vector3(),
       worldAxis = axis < 0 ? null : new THREE.Vector3().setComponent(axis, 1);
-    if (physics && groups.some((group) => !group.kasuga_components?.physics))
+    if (physics && groups.some((group) => !group.lattice_components?.physics))
       throw Error("批量拖动前，请为所有选中骨骼启用刚体");
     if (physics && worldAxis)
       worldAxis.applyQuaternion(
@@ -5248,7 +5248,7 @@
       originals: groups.map((g) => ({
         group: g,
         origin: g.origin.slice(),
-        components: clone(g.kasuga_components || {}),
+        components: clone(g.lattice_components || {}),
       })),
       moved: false,
     };
@@ -5297,7 +5297,7 @@
               p.size[d.axis] + localDelta.getComponent(d.axis),
             );
         } else p.position = add(p.position ?? [0, 4, 0], localDelta.toArray());
-        bone.kasuga_components = { ...clone(original.components), physics: p };
+        bone.lattice_components = { ...clone(original.components), physics: p };
       } else {
         const parentQ =
           bone.mesh.parent?.getWorldQuaternion(new THREE.Quaternion()) ??
@@ -5342,7 +5342,7 @@
     const project = Project,
       previous = syncConfigs.get(project) || {},
       directory = Blockbench.pickDirectory({
-        title: "选择游戏 resourcepacks/kasuga_live 目录",
+        title: "选择游戏 resourcepacks/lattice_live 目录",
         startpath: previous.directory,
       });
     if (!directory) return;
@@ -5358,7 +5358,7 @@
         resource: {
           type: "text",
           label: "游戏模型资源 ID",
-          value: previous.resource || "kasuga_live:models/preview.bbmodel",
+          value: previous.resource || "lattice_live:models/preview.bbmodel",
         },
         format: {
           type: "select",
@@ -5385,7 +5385,7 @@
     }).show();
   }
   function syncKey(project) {
-    return project?.save_path ? "kasuga_live:" + project.save_path : null;
+    return project?.save_path ? "lattice_live:" + project.save_path : null;
   }
   function persistSync(project) {
     const key = syncKey(project),
@@ -5603,12 +5603,12 @@
   }
   let lightDialog;
   function editLight() {
-    const node = Locator.selected?.find((entry) => entry.kasuga_light?.type);
+    const node = Locator.selected?.find((entry) => entry.lattice_light?.type);
     if (!node) throw Error("请先选中 Kasuga 光源定位点。");
     stopPreview();
     validate(capture());
     lightDialog?.delete();
-    const light = node.kasuga_light;
+    const light = node.lattice_light;
     const colorpicker = new ColorPicker({id: "kasuga_light_color", name: "光源颜色", private: true, palette: true, value: light.color ?? "#ffffff"});
     colorpicker.jq.spectrum("option", "showAlpha", false);
     lightDialog = new Dialog({
@@ -5633,7 +5633,7 @@
           values.color = typeof values.color === "string" ? values.color : values.color.toHexString();
           const next = {...light, ...values};
           if (!use_temperature) delete next.temperature;
-          saveNode(node, "kasuga_light", next, "编辑 Kasuga 光源");
+          saveNode(node, "lattice_light", next, "编辑 Kasuga 光源");
           this.hide();
         })();
       },
@@ -5649,7 +5649,7 @@
     const objects = [];
     Undo.initEdit({elements: objects, outliner: true});
     const light = new Locator({name: "light", position: parent?.origin.slice() ?? [0, 0, 0],
-      kasuga_light: {type: "point", enabled: true, color: "#ffffff", intensity: 4, range: 256}})
+      lattice_light: {type: "point", enabled: true, color: "#ffffff", intensity: 4, range: 256}})
       .addTo(parent || "root").init();
     objects.push(light);
     light.select();
@@ -5659,11 +5659,11 @@
   }
   let emitterDialog;
   function editEmitter() {
-    const node = Locator.selected?.find((l) => l.kasuga_emitter?.particle);
+    const node = Locator.selected?.find((l) => l.lattice_emitter?.particle);
     if (!node) throw Error("请先选中 Kasuga 粒子源定位点。");
     stopPreview();
     validate(capture());
-    const e = node.kasuga_emitter,
+    const e = node.lattice_emitter,
       p = e.particle || {};
     emitterDialog?.hide();
     emitterDialog?.delete();
@@ -5794,7 +5794,7 @@
               : particle.color.toHexString();
           saveNode(
             node,
-            "kasuga_emitter",
+            "lattice_emitter",
             {
               ...e,
               enabled,
@@ -5826,7 +5826,7 @@
     const l = new Locator({
       name: "particle_emitter",
       position: parent?.origin.slice() ?? [0, 0, 0],
-      kasuga_emitter: {
+      lattice_emitter: {
         enabled: true,
         rate: 20,
         max_particles: 256,
@@ -5853,7 +5853,7 @@
     const node = Group.first_selected || Locator.selected?.[0];
     if (!node) throw Error("请先选择骨骼或粒子源。");
     const property =
-      node instanceof Group ? "kasuga_components" : node.kasuga_light?.type ? "kasuga_light" : "kasuga_emitter";
+      node instanceof Group ? "lattice_components" : node.lattice_light?.type ? "lattice_light" : "lattice_emitter";
     new Dialog({
       id: "kasuga_json",
       title: "组件 JSON",
@@ -6085,7 +6085,7 @@
       Canvas.scene.updateMatrixWorld(true);
     };
     function solveLibIk() {
-      const ik = Project.kasuga_metadata?.ik;
+      const ik = Project.lattice_metadata?.ik;
       if (!ik) { stopPreview(); return; }
       const start = performance.now();
       targetIds.clear(); ik.asset.targets.forEach(t => targetIds.add(ik.role_bindings[t.source_role]));
@@ -6434,27 +6434,27 @@
       originalJavaLocators = Formats.java_block.locators;
       Formats.java_block.locators = true;
       properties.push(
-        new Property(Group, "object", "kasuga_components", {
+        new Property(Group, "object", "lattice_components", {
           default: () => ({}),
         }),
         // ik_role lives inside this registered object: native merge/copy/Undo preserves it.
-        new Property(Group, "object", "kasuga_bone", { default: () => ({}) }),
-        new Property(Locator, "object", "kasuga_emitter", {
+        new Property(Group, "object", "lattice_bone", { default: () => ({}) }),
+        new Property(Locator, "object", "lattice_emitter", {
           default: () => ({}),
         }),
-        new Property(Locator, "object", "kasuga_light", {default: () => ({})}),
+        new Property(Locator, "object", "lattice_light", {default: () => ({})}),
       );
       installConfigUI();
       listen(Blockbench, "create_undo_save", ({save,aspects}) => {
-        if (aspects.kasuga_metadata) {
-          save.kasuga_metadata = clone(Project.kasuga_metadata || {});
-          save.kasuga_ik_hydration_error = Project.kasuga_ik_hydration_error;
+        if (aspects.lattice_metadata) {
+          save.lattice_metadata = clone(Project.lattice_metadata || {});
+          save.lattice_ik_hydration_error = Project.lattice_ik_hydration_error;
         }
       });
       listen(Blockbench, "load_undo_save", ({save}) => {
-        if (save.kasuga_metadata) {
-          Project.kasuga_metadata = clone(save.kasuga_metadata);
-          Project.kasuga_ik_hydration_error = save.kasuga_ik_hydration_error;
+        if (save.lattice_metadata) {
+          Project.lattice_metadata = clone(save.lattice_metadata);
+          Project.lattice_ik_hydration_error = save.lattice_ik_hydration_error;
         }
       });
       for (const [id, name, icon, fn] of [

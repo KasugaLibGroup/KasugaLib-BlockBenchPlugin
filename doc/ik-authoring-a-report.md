@@ -1,5 +1,7 @@
 # A 阶段插件交付报告
 
+> 历史说明：本报告记录 A 阶段交付（提交 09ee913）。Lattice 协议改名后，文中当前协议键已标注为新名 `lattice` / `lattice_bone` / `Project.lattice_metadata`；旧报告中的 `kasuga_lib` / `kasuga_bone` / `Project.kasuga_metadata` 已停用。
+
 插件侧 A 阶段已完成，本地提交 09ee913；没有修改 lib、版本号，也没有 push 或开 PR。真实宿主交互与游戏联调仍待相应环境验收。
 
 ## 实现位置
@@ -13,13 +15,13 @@
 | attachExtension / readExtension | 813 / 822 | 根字段与 unhandled_root_fields 同源备份；根优先、备份兜底 |
 | capture | 863 | 从当前 Group 导出 ik_role 与新映射，不复制新链到 legacy components |
 | hydrate | 954 | 新资产所有原生 Group 精确 UUID 匹配，失联不猜名称、不创建替代关节；保留失败状态阻止导出 |
-| exportModel | 1050 | 校验后写 kasuga_lib.ik；完整 bbmodel 同步备份 |
+| exportModel | 1050 | 校验后写 lattice.ik；完整 bbmodel 同步备份 |
 | commitLibIk / createLibIk | 1219 / 1238 | 原子校验后应用，显式重绑恢复；创建空目标，Group 与项目元数据参与 Undo |
 | renderLibIk / refreshConfig | 1313 / 1404 | 在现有 Panel 增加六个独立 HINGE 行、role/顺序/UUID 绑定、轴框架、TCP、目标 mask/weights、DLS 参数 |
 | startPreview | 2862 | 新资产拒绝使用旧 CCD 预览入口，明确提示后续六维预览 |
-| onload Group Property / Undo / parsed | 3227 / 3234 / 3287 | 已注册 kasuga_bone 对象保存内部 ik_role；元数据和导入失败状态 Undo；解析读取备份 |
+| onload Group Property / Undo / parsed | 3227 / 3234 / 3287 | 已注册 lattice_bone 对象保存内部 ik_role；元数据和导入失败状态 Undo；解析读取备份 |
 
-角色保存采用方案规定的等价实现：ik_role 位于已有注册对象 Group.kasuga_bone 内，由 Blockbench 的 Property object merge/copy/Group 保存路径处理，不另注册平行角色属性。新资产仅在 Project.kasuga_metadata.ik.asset 内编辑，capture 生成 role_bindings。
+角色保存采用方案规定的等价实现：ik_role 位于已有注册对象 Group.lattice_bone 内，由 Blockbench 的 Property object merge/copy/Group 保存路径处理，不另注册平行角色属性。新资产仅在 Project.lattice_metadata.ik.asset 内编辑，capture 生成 role_bindings。
 
 UI 使用原生表单语义、关联 label、fieldset/legend、提交校验和可聚焦错误状态，依据 Modern Web Guidance 的 forms 指南；不提供 PRISMATIC/ROTOR/terminal/diamond 或其它运行时策略选项。
 
@@ -36,7 +38,7 @@ UI 使用原生表单语义、关联 label、fieldset/legend、提交校验和�
 
 ## 真实产出
 
-examples/ik-six-hinge.bbmodel 是由本次实际 exportModel 函数生成的完整 bbmodel，包含六段几何、独立 tip/goal、旋转父级 mount、非零 TCP offset；fixture 只验证 schema 与往返，不声称目标可达。其根 kasuga_lib.ik 如下，unhandled_root_fields.kasuga_lib 与根扩展深度相等：
+examples/ik-six-hinge.bbmodel 是由本次实际 exportModel 函数生成的完整 bbmodel，包含六段几何、独立 tip/goal、旋转父级 mount、非零 TCP offset；fixture 只验证 schema 与往返，不声称目标可达。其根 lattice.ik 如下，unhandled_root_fields.lattice 与根扩展深度相等：
 
 ```json
 {
@@ -218,7 +220,7 @@ examples/ik-six-hinge.bbmodel 是由本次实际 exportModel 函数生成的完�
         "failure_policy": "KEEP_LAST_VALID",
         "pose_policy": "COMPOSE",
         "solver": {
-          "algorithm": "kasuga:dls",
+          "algorithm": "lattice:dls",
           "position_tolerance": 0.16,
           "orientation_tolerance": 0.57,
           "max_rotation_step": 10,

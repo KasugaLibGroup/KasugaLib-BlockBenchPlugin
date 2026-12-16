@@ -44,10 +44,10 @@ npm run record-demo
 
 ## 保存后自动同步
 
-1. 游戏中执行 `/kasuga_models live start`。客户端会创建并挂载当前游戏目录下的 `resourcepacks/kasuga_live`，开始监控发布标记。
+1. 游戏中执行 `/lattice_models live start`。客户端会创建并挂载当前游戏目录下的 `resourcepacks/lattice_live`，开始监控发布标记。
 2. Blockbench **桌面版**侧栏点“自动同步设置”，选择该目录，填写游戏中使用的模型资源 ID，例如 `kuayue:models/bogey/qj.bbmodel`。默认同步 bbmodel，可内嵌纹理；Java / Bedrock JSON 使用对应项目格式，外部纹理继续按游戏资源 ID 提供。
 3. 勾选“保存后自动同步”。随后每次成功保存工程/导出模型，插件原子替换模型文件、更新独立的扫描清单，最后写发布标记。游戏安静 350 ms 后自动执行资源重载；连续保存会合并，在途重载不会重入。
-4. `/kasuga_models live status` 查看状态；`/kasuga_models live stop` 关闭监听。重启客户端后需重新开启。同步只替换该资源 ID；模型需要由现有游戏对象或预览场景引用。
+4. `/lattice_models live status` 查看状态；`/lattice_models live stop` 关闭监听。重启客户端后需重新开启。同步只替换该资源 ID；模型需要由现有游戏对象或预览场景引用。
 
 同步路径与开关保存在编辑器本机、按工程保存路径隔离，不写入共享模型。网页版保留编辑和视口预览，自动同步需要桌面文件权限。当前使用完整资源重载，重载期间会出现游戏加载界面。
 
@@ -57,17 +57,17 @@ npm run record-demo
 
 可打开 [六关节示例](examples/ik-six-hinge.bbmodel) 检查格式；示例包含旋转父级和非零 TCP，未验证其目标可达性。目标直接使用原生 Group 移动/旋转工具，静态编辑姿态定义 BIND 零位；不提供动画姿态重新标定零位或六维 DLS 视窗预览。
 
-Group 的已注册对象属性 kasuga_bone 保存 ik_role，资产保存在 Project.kasuga_metadata.ik.asset；导出生成 kasuga_lib.ik 的 asset 与 role_bindings（role → Group UUID），不写进旧 components.ik。打开时 UUID 必须精确匹配，失联须在侧栏显式重绑；role/骨骼名重复、链不连续、限位反转、轴未归一化或不正交均阻止导出。A 阶段仅允许六个 HINGE / BIND、kasuga:dls、KEEP_LAST_VALID / COMPOSE，暂拒同模型混用 legacy IK。
+Group 的已注册对象属性 lattice_bone 保存 ik_role，资产保存在 Project.lattice_metadata.ik.asset；导出生成 lattice.ik 的 asset 与 role_bindings（role → Group UUID），不写进旧 components.ik。打开时 UUID 必须精确匹配，失联须在侧栏显式重绑；role/骨骼名重复、链不连续、限位反转、轴未归一化或不正交均阻止导出。A 阶段仅允许六个 HINGE / BIND、lattice:dls、KEEP_LAST_VALID / COMPOSE，暂拒同模型混用 legacy IK。
 
-bbmodel 同时保存 unhandled_root_fields.kasuga_lib 同源备份，打开时优先读取根字段、缺根时使用备份；卸载插件后的普通保存可保留这份备份，但不保证无插件编辑后的关联仍有效。游戏运行需要 KasugaLibNext 的新 IK reader/runtime 接线，本插件的纯逻辑测试不能代替游戏验收。
+bbmodel 同时保存 unhandled_root_fields.lattice 同源备份，打开时优先读取根字段、缺根时使用备份；卸载插件后的普通保存可保留这份备份，但不保证无插件编辑后的关联仍有效。游戏运行需要 KasugaLibNext 的新 IK reader/runtime 接线，本插件的纯逻辑测试不能代替游戏验收。
 
-插件采用增量格式，只在宿主编解码器生成的 JSON 中附加 `kasuga_lib`：bbmodel 与 Java 模型放在根对象，Bedrock 放在对应的 `minecraft:geometry[]` 对象。原来的 `elements`、`bones`、`textures`、`groups` 和其他字段不替换、不删除；不带扩展的模型继续走既有加载流程。Java 原生无骨架，额外骨骼和元素索引绑定全部放在扩展里。
+插件采用增量格式，只在宿主编解码器生成的 JSON 中附加 `lattice`：bbmodel 与 Java 模型放在根对象，Bedrock 放在对应的 `minecraft:geometry[]` 对象。原来的 `elements`、`bones`、`textures`、`groups` 和其他字段不替换、不删除；不带扩展的模型继续走既有加载流程。Java 原生无骨架，额外骨骼和元素索引绑定全部放在扩展里。
 
 格式、单位和默认值见 [KasugaLibNext 组件参考](https://github.com/KasugaLibGroup/KasugaLibNext/blob/master/doc/reference/mc-model-components.md)，Java / Bedrock 示例与 JSON Schema 位于 [KasugaLibNext examples/model-components](https://github.com/KasugaLibGroup/KasugaLibNext/tree/master/examples/model-components)。保留原生结构使普通读取器仍可读取静态几何；IK/物理/发射行为需要理解扩展的读取器。对会拒绝未知键的严格格式校验器，须另外验证其兼容性，不能从 JSON 合法推断其运行时接受。
 
 ## 当前预览范围
 
-光源随 Locator 和父骨骼运动，数据作为可选 `kasuga_lib.lights` 导出；bbmodel、Java 和 Bedrock 均保留原生几何。游戏加载后自动绑定模型附着点，跟随动画，并在卸载或销毁实例时移除。勾选色温时，色温覆盖 HEX 颜色；关闭色温后恢复保存的颜色。
+光源随 Locator 和父骨骼运动，数据作为可选 `lattice.lights` 导出；bbmodel、Java 和 Bedrock 均保留原生几何。游戏加载后自动绑定模型附着点，跟随动画，并在卸载或销毁实例时移除。勾选色温时，色温覆盖 HEX 颜色；关闭色温后恢复保存的颜色。
 
 编辑器预览用颜色标记、面板/介质轮廓和 Three.js 点光展示摆放，不复刻游戏的矩形积分、体积散射或阴影。最终照明使用 KasugaLibNext 的资源 shader；色温预览与游戏采用相同近似拟合。
 
