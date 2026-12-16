@@ -273,16 +273,21 @@ const assert = require("node:assert/strict");
       endBone.select();
       BarItems.kasuga_ik.click();
       check(Modes.id === "kasuga_ik_mode", "IK mode failed");
-      const iterations = panel.node.querySelector(
-        '[data-field="iterations"] input[type="number"]',
+      check(
+        !panel.node.querySelector('[data-field="iterations"]') &&
+          !panel.node.querySelector('[data-field="target"]') &&
+          !panel.node.querySelector('[data-action="create-ik"]') &&
+          !panel.node.querySelector('[data-action="move-target"]'),
+        "legacy IK fields and buttons must not render",
       );
-      iterations.value = "48";
-      iterations.dispatchEvent(new Event("input"));
-      panel.node.querySelector('[data-action="apply"]').click();
-      check(endBone.lattice_components.ik.iterations === 48, "IK panel save");
+      check(
+        /IK 配置/.test(panel.node.textContent) &&
+          !/legacy IK|目标骨骼|链根骨骼|一键创建 IK 目标/.test(panel.node.textContent),
+        "IK mode must render only the lib IK panel",
+      );
       check(
         KasugaModelComponents.editor.bones.length === Group.all.length,
-        "diamond bones missing",
+        "bone handles missing",
       );
       // Exercise the real save callback while giving the web host a deterministic desktop filesystem.
       const originalRequire = window.require,
@@ -343,8 +348,10 @@ const assert = require("node:assert/strict");
         files.get("/preview-pack/assets/smoke/models/live.bbmodel"),
       );
       check(
-        live.lattice.bones.some((b) => b.components.ik?.iterations === 48),
-        "save hook did not publish updated IK",
+        live.lattice.bones.some(
+          (b) => b.components.physics?.mass === 2 && b.name === "tail",
+        ),
+        "save hook did not publish updated physics",
       );
       const oldMarker = files.get("/preview-pack/.lattice-sync.json");
       Codecs.project.afterSave("/preview-author.bbmodel");
@@ -388,8 +395,7 @@ const assert = require("node:assert/strict");
         "project data leaked",
       );
       Codecs.project.parse(saved);
-      // The quick workflow must create a valid world-aligned target, including
-      // under rotated parents, and remain one complete undoable authoring edit.
+      // The IK panel must render the lib IK empty state and create an asset from it.
       newProject(Formats.bedrock);
       const quickRoot = new Group({ name: "quick_root", origin: [3, 2, 1], rotation: [0, 0, 35] }).init(),
         quickMid = new Group({ name: "quick_mid", origin: [3, 10, 1] }).addTo(quickRoot).init(),
@@ -398,48 +404,41 @@ const assert = require("node:assert/strict");
       Canvas.updateAll();
       quickEnd.select();
       KasugaModelComponents.enterConfigMode("ik");
-      check(!panel.node.querySelector('[data-section="advanced"]').open, "advanced settings should start folded");
-      Canvas.scene.updateMatrixWorld(true);
-      const expectedTarget = quickEnd.mesh.getWorldPosition(new THREE.Vector3());
-      const createIkButton = panel.node.querySelector('[data-action="create-ik"]');
-      check(createIkButton.disabled, "legacy IK create button must be disabled");
-      check(/legacy IK/.test(createIkButton.title), "legacy IK create button must explain why it is disabled");
-      const advancedSection = panel.node.querySelector('[data-section="advanced"]');
-      advancedSection.open = true;
-      for (const id of ["rod-controls", "diamonds"]) {
-        const legacyButton = panel.node.querySelector(`[data-action="${id}"]`);
-        check(legacyButton.disabled, `${id} must be disabled`);
-        check(/legacy IK/.test(legacyButton.title), `${id} must explain why it is disabled`);
-      }
-      advancedSection.open = false;
-      createIkButton.click();
-      check(!quickEnd.lattice_components.ik && !Group.all.some((g) => g.name === "quick_end_IK目标"),
-        "disabled legacy IK create button must not create data");
-      // Existing legacy components.ik remains editable, previewable and round-trips.
-      const quickTarget = new Group({ name: "quick_target", origin: expectedTarget.toArray() }).init();
-      quickEnd.lattice_components = {
-        custom: { keep: true },
-        ik: {
-          target: quickTarget.uuid,
-          links: [{ bone: quickRoot.uuid }, { bone: quickMid.uuid }],
-          iterations: 64,
-          tolerance: 0.01,
-          max_step: 45,
-        },
-      };
-      Canvas.scene.updateMatrixWorld(true);
-      check(quickTarget.mesh.getWorldPosition(new THREE.Vector3()).distanceTo(expectedTarget) < 1e-6, "quick target does not match rotated endpoint");
+      check(
+        !/legacy IK|目标骨骼|链根骨骼|一键创建 IK 目标|菱形闭环/.test(panel.node.textContent),
+        "empty IK mode must not show legacy IK UI",
+      );
+      check(
+        !panel.node.querySelector('[data-action="create-ik"]') &&
+          !panel.node.querySelector('[data-action="move-target"]') &&
+          !panel.node.querySelector('[data-action="rod-controls"]') &&
+          !panel.node.querySelector('[data-action="diamonds"]') &&
+          !panel.node.querySelector('[data-field="iterations"]'),
+        "legacy IK controls must be removed from IK mode",
+      );
+      check(BarItems.kasuga_ik_add, "lib IK add toolbar must be mounted");
+      BarItems.kasuga_ik_add.click();
+      check(
+        Dialog.open?.title?.includes("新建 lib IK"),
+        "lib IK add dialog must open from the empty panel",
+      );
+      Dialog.open.setFormValues({
+        id: "quick_arm",
+        base: quickRoot.uuid,
+        tip: quickEnd.uuid,
+        goal: "",
+      });
+      Dialog.open.confirm();
+      check(
+        Project.lattice_metadata.ik?.asset.chains.length === 1,
+        "empty lib IK panel could not create a chain",
+      );
+      check(
+        !quickEnd.lattice_components.ik &&
+          quickEnd.lattice_components.custom.keep,
+        "lib IK creation must not write or drop legacy components",
+      );
       KasugaModelComponents.validate(KasugaModelComponents.capture());
-      check(quickEnd.lattice_components.custom.keep, "legacy IK lost unrelated data");
-      quickEnd.select();
-      KasugaModelComponents.enterConfigMode("ik");
-      check(panel.node.querySelector('[data-action="move-target"]'), "existing legacy IK must keep its move-target action");
-      const quickIterations = panel.node.querySelector('[data-field="iterations"] input[type="number"]');
-      quickIterations.value = "48";
-      quickIterations.dispatchEvent(new Event("input"));
-      panel.node.querySelector('[data-action="preview"]').click();
-      check(quickEnd.lattice_components.ik.iterations === 48 && KasugaModelComponents.preview, "preview must apply pending edits first");
-      KasugaModelComponents.stopPreview();
       quickRoot.select();
       quickMid.multiSelect();
       updateSelection();
@@ -467,11 +466,11 @@ const assert = require("node:assert/strict");
         ends.push(end);
       }
       ends[0].select();ends[1].multiSelect();updateSelection();KasugaModelComponents.enterConfigMode("ik");
-      const diamondsButton = panel.node.querySelector('[data-action="diamonds"]');
-      check(diamondsButton.disabled, "diamonds create button must be disabled");
-      check(/legacy IK/.test(diamondsButton.title), "diamonds button must explain why it is disabled");
-      diamondsButton.click();
-      check(!Dialog.open, "disabled diamonds button must not open its dialog");
+      check(
+        !panel.node.querySelector('[data-action="diamonds"]') &&
+          !panel.node.textContent.includes("菱形闭环"),
+        "legacy diamond editor must be removed from IK mode",
+      );
       // Existing diamond metadata still drives preview, export and hydration.
       Project.lattice_metadata = {
         ...Project.lattice_metadata,
@@ -492,7 +491,7 @@ const assert = require("node:assert/strict");
       Plugins.registered.kasuga_model_components.onunload();
       check(
         !Canvas.scene.children.some(
-          (o) => o.name === "Kasuga component preview",
+          (o) => o.name === "Lattice component preview",
         ),
         "unload leaked scene objects",
       );

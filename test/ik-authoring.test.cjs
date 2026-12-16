@@ -14,6 +14,7 @@ class Node {
   setAttribute(key, value) { this.attributes[key] = value; }
   removeAttribute(key) { delete this.attributes[key]; }
   remove() { const parent=this.parentNode;if(parent){const i=parent.children.indexOf(this);if(i>=0)parent.children.splice(i,1)}this.parentNode=undefined; }
+  replaceChildren(...nodes) { this.children = nodes.filter(n => typeof n === "object"); nodes.forEach(n => { if (typeof n === "object") n.parentNode = this; }); }
   after(...nodes) { const parent=this.parentNode,i=parent.children.indexOf(this);nodes.forEach(node=>{node.parentNode=parent});parent.children.splice(i+1,0,...nodes); }
   querySelector(tag) { return this.querySelectorAll(tag)[0]; }
   contains(node) { return this.children.includes(node) || this.children.some(child => child.contains?.(node)); }
@@ -143,8 +144,15 @@ function host(groups, metadata = {}) {
   }
   const modeSwitches = [];
   const Modes = { id: "kasuga_ik_mode", edit: false, options: { edit: { select() { modeSwitches.push("edit"); } } } };
+  class Action {
+    constructor(id, options) { Object.assign(this, { id, ...options }); this.node = new Node("div"); BarItems[id] = this; }
+    update() {}
+    delete() { delete BarItems[this.id]; }
+  }
+  class Menu { constructor(structure) { this.structure = structure; } open() {} }
+  const Language = { data: {}, addTranslations(language, entries) { Object.assign(this.data, entries); } };
   const context = vm.createContext({ Group, Locator: { all: [] }, Modes,
-    Vue,NumSlider,Toolbar,BarItems,Toolbars,
+    Vue,NumSlider,Toolbar,BarItems,Toolbars,Action,Menu,Language,
     Plugin: { register() {} }, Project: { lattice_metadata: copy(metadata) },
     Canvas: { updateAll() {} }, Blockbench: { showMessageBox: value => errors.push(value.message), getIconNode: name => Object.assign(new Node("i"), {textContent: name}) },
     console: { error() {} },
@@ -167,7 +175,7 @@ function host(groups, metadata = {}) {
   const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
   // Expose the actual host adapters without installing the unrelated editor GUI.
   vm.runInContext(source.replace('  Plugin.register("kasuga_model_components", {',
-    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, createLibIkPreviewRow, syncLibIkPreviewRow, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars,syncLibIkSelectionFromOutliner,updateIkArrows,clearIkArrows};\n  Plugin.register("kasuga_model_components", {'), context);
+    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, createLibIkPreviewRow, syncLibIkPreviewRow, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars,syncLibIkSelectionFromOutliner,updateIkArrows,clearIkArrows,refreshConfig,setConfigPanel:value=>{configPanel=value}};\n  Plugin.register("kasuga_model_components", {'), context);
   return { api: context.hostApi, project: context.Project, groups: Group.all, Group, Modes, modeSwitches, errors, edits, dialogs, document: context.document,BarItems,Toolbars,panel };
 }
 
@@ -500,7 +508,7 @@ test("empty and multi-chain panels build the native tree and expand only the app
   const f = fixture(), second = secondSkeleton().slice(0,7), h = host([...f.groups, ...second]);
   h.groups.forEach(g => { g.lattice_bone = {}; });
   const empty = new Node("section");
-  assert.equal(h.api.renderLibIk(empty), false);
+  assert.equal(h.api.renderLibIk(empty), true);
   assert.equal(chainRows(empty).length, 0);
   assert.equal(empty.querySelectorAll("div").filter(n => n.className.includes("kasuga-ik-toolbar")).length, 1);
   h.api.createLibIk(); h.dialogs.at(-1).onConfirm({id:"arm", base:f.groups[0].uuid, tip:f.groups[6].uuid, goal:f.groups[7].uuid});
@@ -514,6 +522,57 @@ test("empty and multi-chain panels build the native tree and expand only the app
   assert.equal(rows[1].children[1].children[0].style["--indentation"], 1);
   assert.equal(h.edits.length, 2);
   assert.equal(h.api.capture().ik.asset.chains.length, 2);
+});
+
+test("IK mode renders the lib IK empty panel with no legacy fields or prompts and can create a chain", () => {
+  const f = fixture(), h = host(f.groups);
+  h.groups.forEach(g => { g.lattice_bone = {}; });
+  const root = new Node("div"),
+    configPanel = {
+      node: root, toolbars: [], width: 350, folded: false, update() {},
+      addToolbar(toolbar, anchorId) {
+        const anchor = Node.all.findLast(n => n.attributes.toolbar_id === anchorId && n.parentNode);
+        if (anchor) {
+          toolbar.label_node = Object.assign(new Node("p"), { className: "panel_toolbar_label", textContent: toolbar.name });
+          anchor.after(toolbar.label_node, toolbar.node);
+        }
+        this.toolbars.push(toolbar);
+      },
+    };
+  h.api.setConfigPanel(configPanel);
+  h.api.refreshConfig(true);
+  const text = (node) => [node.textContent || "", ...node.children.filter(n => typeof n === "object").map(text)].join(" ");
+  const rendered = text(root);
+  assert.match(rendered, /IK 配置/);
+  assert.match(rendered, /IK 预览/);
+  for (const legacy of ["legacy IK", "一键创建 IK 目标", "目标骨骼", "链根骨骼", "菱形闭环", "开始预览", "只显示所选"])
+    assert.ok(!rendered.includes(legacy), legacy + " must not appear in IK mode");
+  for (const key of ["target", "root", "target_position", "enabled", "iterations", "tolerance", "max_step", "minimum", "maximum"])
+    assert.equal(root.querySelector(`[data-field="${key}"]`), undefined, key + " must not appear in IK mode");
+  assert.ok(root.querySelector(".kasuga-ik-toolbar"));
+  assert.ok(h.BarItems.kasuga_ik_add, "lib IK add toolbar action must be mounted");
+  const before = h.dialogs.length;
+  h.BarItems.kasuga_ik_add.click();
+  assert.equal(h.dialogs.length, before + 1, "add toolbar must open the lib IK chain dialog");
+  assert.match(h.dialogs.at(-1).title, /新建 lib IK/);
+  const f2 = fixture(), h2 = host(f2.groups);
+  h2.groups.forEach(g => { g.lattice_bone = {}; });
+  const emptyRoot = new Node("section");
+  assert.equal(h2.api.renderLibIk(emptyRoot), true);
+  h2.api.createLibIk();
+  h2.dialogs.at(-1).onConfirm({ id: "first", base: h2.groups[0].uuid, tip: h2.groups[6].uuid, goal: "" });
+  assert.deepEqual(h2.errors, []);
+  assert.equal(h2.api.capture().ik.asset.chains.length, 1);
+  assert.ok(h2.groups.every(g => !g.lattice_components.ik));
+});
+
+test("legacy IK editor strings and functions are removed from the plugin", () => {
+  const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
+  for (const token of [
+    "一键创建 IK 目标", "目标骨骼", "链根骨骼", "legacy IK 创建已停用", "菱形闭环",
+    "editDiamonds", "createIkTarget", "createRodControls", "disableLegacyIkCreation",
+    "LEGACY_IK_CREATE_REASON", "DEFAULT_IK", "kasuga_diamonds", "move-target", "create-ik", "rod-controls",
+  ]) assert.ok(!source.includes(token), token + " must be removed from the legacy IK editor");
 });
 
 test("native coordinate edits capture positions and quaternion rotations exactly", () => {

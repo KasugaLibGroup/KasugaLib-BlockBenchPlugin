@@ -131,33 +131,15 @@ test("batch component patches preserve unrelated bone data", () => {
     }),
   );
   assert.deepEqual(data, snapshot);
-  assert.throws(() =>
-    core.applyComponentBatch(data, ["tip", "mid"], "ik", {
-      fields: { root: true, target: true },
-      values: { root: "mid", target: "target" },
-    }),
-  );
-  assert.deepEqual(data, snapshot);
-  const limited = rig();
-  limited.bones[2].components.ik.links[0].min = [-90, -90, -90];
-  limited.bones[2].components.ik.links[0].max = [30, 40, 50];
-  const next = core.applyComponentBatch(limited, ["tip"], "ik", {
-    fields: { minimum: true },
-    values: { minimum: [-10, -20, -30] },
-  });
-  assert.deepEqual(next.bones[2].components.ik.links[0].max, [30, 40, 50]);
-  assert.equal(next.bones[2].components.ik.target, "target");
-  const noIk = rig();
-  delete noIk.bones[2].components.ik;
   assert.throws(
     () =>
-      core.applyComponentBatch(noIk, ["tip"], "ik", {
+      core.applyComponentBatch(data, ["tip", "mid"], "ik", {
         fields: { root: true, target: true },
         values: { root: "mid", target: "target" },
       }),
-    /legacy IK 创建已停用/,
+    /unsupported component mode ik/,
   );
-  assert.equal(noIk.bones[2].components.ik, undefined);
+  assert.deepEqual(data, snapshot);
 });
 
 test("live pack publications preserve native JSON and reject path escapes", () => {

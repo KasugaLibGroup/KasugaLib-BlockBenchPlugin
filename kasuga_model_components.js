@@ -1,4 +1,4 @@
-/* Kasuga Model Components — one-file Blockbench plugin and testable authoring core. */
+/* Lattice Model Components — one-file Blockbench plugin and testable authoring core. */
 (function () {
   "use strict";
   const clone = (value) => JSON.parse(JSON.stringify(value));
@@ -36,7 +36,7 @@
       throw Error(`${path}: expected vector3`);
     v.forEach((n, i) => finite(n, `${path}[${i}]`));
   }
-  // New lib IK is a model-level asset. Legacy components.ik remains independent.
+  // New lib IK is a model-level asset. Legacy components.ik data stays readable and cannot mix with lib IK.
   const IK_MASK = ["px", "py", "pz", "rx", "ry", "rz"];
   const IK_SOLVER = {
     algorithm: "lattice:dls", position_tolerance: 0.16, orientation_tolerance: 0.57,
@@ -1696,12 +1696,7 @@
     }
     return data;
   }
-  const DEFAULT_IK = {
-      iterations: 32,
-      tolerance: 0.01,
-      max_step: 45,
-    },
-    DEFAULT_PHYSICS = {
+  const DEFAULT_PHYSICS = {
       mode: "rotation",
       shape: "capsule",
       size: [1, 4, 1],
@@ -1717,9 +1712,8 @@
       collision_group: 0,
       non_collision_mask: 0,
     };
-  const LEGACY_IK_CREATE_REASON =
-    "legacy IK 创建已停用，请使用 lib IK；已有 components.ik 仍可编辑、拖动和预览";
   function applyComponentBatch(data, boneIds, mode, change) {
+    if (mode !== "physics") throw Error(`batch: unsupported component mode ${mode}`);
     const result = clone(data),
       ids = new Set(boneIds || []),
       fields = change?.fields || {},
@@ -1735,16 +1729,8 @@
         vector(values.pivot, "bone.pivot");
         bone.pivot = clone(values.pivot);
       }
-      if (fields.target_position) {
-        vector(values.target_position, "ik.target_position");
-        const target = bones.get(
-          fields.target ? values.target : bone.components.ik?.target,
-        );
-        if (!target) throw Error("请先设置 IK 目标");
-        target.pivot = clone(values.target_position);
-      }
       const componentFields = Object.keys(fields).filter(
-        (key) => !["parent_group", "pivot", "target_position"].includes(key),
+        (key) => !["parent_group", "pivot"].includes(key),
       );
       if (mode === "physics") {
         if (fields.enabled && values.enabled === false) {
@@ -1778,78 +1764,6 @@
               : {}),
           };
         }
-      } else if (mode === "ik") {
-        if (fields.enabled && values.enabled === false) {
-          delete bone.components.ik;
-          continue;
-        }
-        if (!bone.components.ik) {
-          if (
-            componentFields.some(
-              (key) => key !== "enabled" || values.enabled !== false,
-            )
-          )
-            throw Error(LEGACY_IK_CREATE_REASON);
-          continue;
-        }
-        if (
-          fields.enabled ||
-          componentFields.some((key) => key !== "enabled" && fields[key])
-        )
-          bone.components.ik = {
-            ...DEFAULT_IK,
-            ...clone(bone.components.ik || {}),
-          };
-        const ik = bone.components.ik;
-        if (!ik) continue;
-        if (fields.target) ik.target = values.target;
-        if (fields.iterations) ik.iterations = values.iterations;
-        if (fields.tolerance) ik.tolerance = values.tolerance;
-        if (fields.max_step) ik.max_step = values.max_step;
-        if (fields.root) {
-          const links = [],
-            ancestors = [],
-            seen = new Set([bone.id]);
-          for (
-            let parent = bones.get(bone.parent);
-            parent;
-            parent = bones.get(parent.parent)
-          ) {
-            if (seen.has(parent.id))
-              throw Error(`bones.${bone.id}: parent cycle`);
-            seen.add(parent.id);
-            ancestors.push(parent);
-          }
-          const rootIndex = ancestors.findIndex(
-            (ancestor) => ancestor.id === values.root,
-          );
-          if (rootIndex < 0)
-            throw Error(`ik.${id}: 链根必须是当前骨骼的父级骨骼`);
-          for (let index = rootIndex; index >= 0; index--)
-            links.push(
-              clone(
-                ik.links?.find((link) => link.bone === ancestors[index].id) || {
-                  bone: ancestors[index].id,
-                },
-              ),
-            );
-          ik.links = links;
-        }
-        if (fields.minimum || fields.maximum) {
-          const minimum = values.minimum || [-180, -180, -180],
-            maximum = values.maximum || [180, 180, 180];
-          ik.links = (ik.links || []).map((link) => ({
-            ...link,
-            min: clone(
-              fields.minimum ? minimum : (link.min ?? [-180, -180, -180]),
-            ),
-            max: clone(
-              fields.maximum ? maximum : (link.max ?? [180, 180, 180]),
-            ),
-          }));
-        }
-      } else {
-        throw Error(`batch: unsupported component mode ${mode}`);
       }
     }
     validate(result);
@@ -1910,7 +1824,7 @@
           {
             pack: {
               pack_format: 34,
-              description: "Kasuga Blockbench live preview",
+              description: "Lattice Blockbench live preview",
             },
           },
           null,
@@ -2159,9 +2073,9 @@
     );
   }
   function report(error) {
-    console.error("[Kasuga Model Components]", error);
+    console.error("[Lattice Model Components]", error);
     Blockbench.showMessageBox({
-      title: "Kasuga 模型组件",
+      title: "Lattice 模型组件",
       message: String(error.message || error),
     });
   }
@@ -2302,7 +2216,7 @@
       return;
     }
     if (event.options?.collection_only || event.options?.collection)
-      throw Error("Kasuga 组件请导出完整模型，集合导出会截断骨骼引用。");
+      throw Error("Lattice 组件请导出完整模型，集合导出会截断骨骼引用。");
     if (kind === "java") {
       const cubes = [];
       const walk = (nodes) =>
@@ -2353,19 +2267,6 @@
   const selectedBones = () =>
     (Group.multi_selected || []).filter((g) => !g.locked && g.export !== false);
   const configFields = {
-    ik: [
-      ["parent_group", "父级骨骼（组层级）", "bone", ""],
-      ["pivot", "骨骼枢轴 / px", "vector", [0, 0, 0]],
-      ["target_position", "IK 目标枢轴 / px", "vector", [0, 0, 0]],
-      ["enabled", "启用 IK", "boolean", false],
-      ["target", "目标骨骼", "bone", ""],
-      ["root", "链根骨骼", "bone", ""],
-      ["iterations", "迭代次数", "number", 32],
-      ["tolerance", "误差 / px", "number", 0.01],
-      ["max_step", "每步旋转 / °", "number", 45],
-      ["minimum", "链节最小角 / °", "vector", [-180, -180, -180]],
-      ["maximum", "链节最大角 / °", "vector", [180, 180, 180]],
-    ],
     physics: [
       ["parent_group", "父级骨骼（组层级）", "bone", ""],
       ["pivot", "骨骼枢轴 / px", "vector", [0, 0, 0]],
@@ -2429,11 +2330,6 @@
     parent.append(node);
     return node;
   }
-  function disableLegacyIkCreation(node) {
-    node.disabled = true;
-    node.title = LEGACY_IK_CREATE_REASON;
-    return node;
-  }
   function panelGuard(fn) {
     try {
       fn();
@@ -2449,16 +2345,7 @@
     if (key === "parent_group")
       return bone.parent instanceof Group ? bone.parent.uuid : "";
     if (key === "pivot") return bone.origin.slice();
-    if (key === "target_position")
-      return (
-        groupList()
-          .find((g) => g.uuid === c?.target)
-          ?.origin.slice() ?? fallback
-      );
     if (key === "enabled") return !!c;
-    if (key === "root") return c?.links?.[0]?.bone ?? fallback;
-    if (key === "minimum") return c?.links?.[0]?.min ?? fallback;
-    if (key === "maximum") return c?.links?.[0]?.max ?? fallback;
     if (key === "joint_min") return c?.joint?.rotation_min ?? fallback;
     if (key === "joint_max") return c?.joint?.rotation_max ?? fallback;
     return c?.[key] ?? fallback;
@@ -2583,7 +2470,7 @@
   function mountCoordinateToolbar(parent, label, get, change, options = {}) {
     const id = "kasuga_coordinate_" + ++coordinateSerial;
     const panel = configPanel || options.panel;
-    if (!panel) throw Error("Kasuga coordinate toolbar requires a Panel");
+    if (!panel) throw Error("Lattice coordinate toolbar requires a Panel");
     const transaction = options.transaction || {
       before() {},
       after() {},
@@ -3014,7 +2901,7 @@
     if (!ikArrowOverlay || ikArrowOverlay.parent !== Canvas.scene) {
       if (ikArrowOverlay) clearIkArrows();
       ikArrowOverlay = new THREE.Group();
-      ikArrowOverlay.name = "Kasuga IK reference arrows";
+      ikArrowOverlay.name = "Lattice IK reference arrows";
       ikArrowOverlay.no_export = true;
       Canvas.scene.add(ikArrowOverlay);
     }
@@ -3066,7 +2953,7 @@
       if (referenceWorld) {
         const dir = s.dir.set(referenceWorld[0], referenceWorld[1], referenceWorld[2]).normalize();
         const arrow = ensure(`${jointKey}:ref`, "arrow", "ref",
-          () => makeArrow("Kasuga IK reference arrow: " + jointKey, IK_ARROW_COLOR));
+          () => makeArrow("Lattice IK reference arrow: " + jointKey, IK_ARROW_COLOR));
         arrow.position.copy(origin);
         arrow.setDirection(dir);
         arrow.setLength(arrowLength, headLength, headWidth);
@@ -3077,7 +2964,7 @@
         if (!worldAxis) continue;
         const axis = s.axis.set(worldAxis[0], worldAxis[1], worldAxis[2]).normalize();
         const arrow = ensure(`${jointKey}:rot:${spec.axisIndex}`, "arrow", "axis",
-          () => makeArrow(`Kasuga IK axis arrow: ${jointKey}:${spec.axisIndex}`, IK_AXIS_COLOR));
+          () => makeArrow(`Lattice IK axis arrow: ${jointKey}:${spec.axisIndex}`, IK_AXIS_COLOR));
         arrow.position.copy(origin);
         arrow.setDirection(axis);
         arrow.setLength(arrowLength, headLength, headWidth);
@@ -3092,7 +2979,7 @@
             depthWrite: false, side: THREE.DoubleSide,
           });
           return ikPrepareGizmoObject(new THREE.Mesh(ikSectorGeometry(spec.start, spec.sweep), material),
-            `Kasuga IK rotation sector: ${jointKey}:${spec.axisIndex}`);
+            `Lattice IK rotation sector: ${jointKey}:${spec.axisIndex}`);
         });
         ikOrientSector(sector, origin, axis, zero, sectorRadius);
       }
@@ -3106,7 +2993,7 @@
           geometry.setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0, 1, 0, 0], 3));
           const material = new THREE.LineBasicMaterial({ color: IK_ARROW_COLOR });
           return ikPrepareGizmoObject(new THREE.Line(geometry, material),
-            `Kasuga IK translation segment: ${baseKey}`);
+            `Lattice IK translation segment: ${baseKey}`);
         });
         line.position.copy(origin).addScaledVector(axis, spec.min);
         line.quaternion.setFromUnitVectors(s.unitX, axis);
@@ -3116,7 +3003,7 @@
             const geometry = new THREE.SphereGeometry(1, 10, 8);
             const material = new THREE.MeshBasicMaterial({ color: IK_ARROW_COLOR });
             return ikPrepareGizmoObject(new THREE.Mesh(geometry, material),
-              `Kasuga IK translation endpoint: ${baseKey}:${end}`);
+              `Lattice IK translation endpoint: ${baseKey}:${end}`);
           });
           point.position.copy(origin).addScaledVector(axis, end ? spec.max : spec.min);
           point.scale.setScalar(endpointRadius);
@@ -4375,7 +4262,7 @@
     libIkAddState.chainId = selectedChain?.id;
     libIkAddState.hinges = selectedChain?.links.length ?? 0;
     mountLibIkBar(libIkVue.$el);
-    return !!existing;
+    return true;
   }
   function syncLibIkPreviewRow() {
     const input = libIkPreviewInput;
@@ -4425,54 +4312,37 @@
     button("IK 配置", () => enterConfigMode("ik"), tabs, "ik-mode");
     button("物理配置", () => enterConfigMode("physics"), tabs, "physics-mode");
     root.append(tabs);
+    if (configMode === "ik") {
+      renderLibIk(root);
+      rebuildEditor();
+      updateIkArrows();
+      return;
+    }
     const status = element(
       "p",
       { className: "kasuga-status" },
       `已选择 ${bones.length} 根骨骼：${bones.map((b) => b.name).join("、") || "点击水滴骨骼或大纲中的组"}`,
     );
     root.append(status);
-    if (configMode === "ik" && renderLibIk(root)) { rebuildEditor(); updateIkArrows(); return; }
     const hint = element(
       "p",
       { className: "kasuga-hint" },
       bones.length > 1
         ? "修改参数会自动勾选，未修改的值保持各自设置。Ctrl / ⌘ 或 Shift 多选；Esc 取消拾取 / 拖动。"
-        : "选骨骼 → 创建组件 → 拖动并预览。修改参数后点“应用修改”或“应用并预览”；Esc 取消拾取 / 拖动。",
+        : "修改参数后点“应用修改”或“应用并预览”；Esc 取消拾取 / 拖动。",
     );
     root.append(hint);
     const quick = element("div", { className: "kasuga-row kasuga-quick" });
-    if (configMode === "ik") {
-      const hasIk = bones.length === 1 && bones[0].lattice_components?.ik;
-      if (!hasIk)
-        disableLegacyIkCreation(
-          button("一键创建 IK 目标", createIkTarget, quick, "create-ik"),
-        );
-      else
-        button(
-          "移动 IK 目标",
-          () => {
-            handleMode = "target";
-            rebuildEditor();
-          },
-          quick,
-          "move-target",
-        );
-      root.append(quick);
-      root.append(element("p", { className: "kasuga-hint" },
-        hasIk ? "拖动彩色箭头移动目标，再点预览查看骨骼跟随。"
-          : "legacy IK 创建已停用，请使用 lib IK。已有 components.ik 的骨骼仍可编辑、拖动和预览。"));
-    } else {
-      button(
-        "一键启用物理",
-        () => commitConfig({
-          fields: { ...panelState.fields, enabled: true },
-          values: { ...panelState.values, enabled: true },
-        }),
-        quick,
-        "enable-physics",
-      ).disabled = !bones.length || bones.every((b) => b.lattice_components?.physics);
-      root.append(quick);
-    }
+    button(
+      "一键启用物理",
+      () => commitConfig({
+        fields: { ...panelState.fields, enabled: true },
+        values: { ...panelState.values, enabled: true },
+      }),
+      quick,
+      "enable-physics",
+    ).disabled = !bones.length || bones.every((b) => b.lattice_components?.physics);
+    root.append(quick);
     const focusLabel = element("label", { className: "kasuga-label" }),
       focus = element("input", { type: "checkbox", checked: focusBones });
     focus.dataset.action = "focus-bones";
@@ -4483,11 +4353,11 @@
     focusLabel.append(focus, document.createTextNode(" 只显示所选与关联骨骼"));
     root.append(focusLabel);
     const tools = element("div", { className: "kasuga-row" });
-    for (const [id, label] of configMode === "physics" ? [
+    for (const [id, label] of [
       ["translate", "移动"],
       ["rotate", "旋转"],
       ["scale", "尺寸"],
-    ] : [])
+    ])
       button(
         label,
         () => {
@@ -4514,29 +4384,7 @@
     advanced.append(element("summary", {}, "高级设置 · 枢轴、关节与精细参数"));
     const mode = configMode;
     advanced.ontoggle = () => { advancedOpen[mode] = advanced.open; };
-    if (configMode === "ik") {
-      const helpers = element("div", { className: "kasuga-row" });
-      disableLegacyIkCreation(
-        button(
-          "为连杆创建 IK 控制点",
-          createRodControls,
-          helpers,
-          "rod-controls",
-        ),
-      );
-      advanced.append(helpers);
-      disableLegacyIkCreation(
-        button("菱形闭环约束…", editDiamonds, advanced, "diamonds"),
-      );
-    }
-    const basicFields = configMode === "ik"
-      ? ["target", "root"]
-      : ["shape", "size", "mass", "angular_damping"];
-    const hasExistingLegacyIk = bones.some((bone) => bone.lattice_components?.ik),
-      legacyIkFields = new Set([
-        "target_position", "enabled", "target", "root", "iterations",
-        "tolerance", "max_step", "minimum", "maximum",
-      ]);
+    const basicFields = ["shape", "size", "mass", "angular_damping"];
     const updatePending = () => {
       const count = Object.values(panelState.fields).filter(Boolean).length;
       const applyButton = root.querySelector('[data-action="apply"]');
@@ -4548,9 +4396,7 @@
       }
       previewButton.textContent = preview ? "停止预览" : count ? "应用并预览" : "开始预览";
     };
-    for (const [key, label, type, fallback, options] of configFields[
-      configMode
-    ]) {
+    for (const [key, label, type, fallback, options] of configFields.physics) {
       const values = bones.map((bone) => currentField(bone, key, fallback)),
         value = values[0] ?? fallback,
         mixed = values.some((v) => JSON.stringify(v) !== JSON.stringify(value)),
@@ -4610,12 +4456,6 @@
         input.onchange = input.oninput = () =>
           mark(type === "boolean" ? input.checked : input.valueAsNumber);
         row.append(input);
-      }
-      if (configMode === "ik" && !hasExistingLegacyIk && legacyIkFields.has(key)) {
-        row.classList.add("is-disabled");
-        row.title = LEGACY_IK_CREATE_REASON;
-        for (const control of row.querySelectorAll("input, select, button"))
-          control.disabled = true;
       }
       (basicFields.includes(key) ? root : advanced).append(row);
     }
@@ -4682,7 +4522,7 @@
             : groupList().find((g) => g.uuid === bone.parent),
         );
     }
-    Undo.finishEdit(`批量编辑 Kasuga ${mode === "ik" ? "IK" : "物理"}`);
+    Undo.finishEdit("批量编辑 Lattice 物理");
     Project.saved = false;
     Canvas.updateAll();
     refreshConfig(true);
@@ -4692,7 +4532,7 @@
     picking = { field, bones: panelState.bones.slice(), project: Project };
     rebuildEditor();
     configPanel.node.querySelector(".kasuga-status").textContent =
-      "请点击目标骨骼的水滴、体块或骨骼树；Esc 取消";
+      "请点击选定的骨骼水滴、体块或骨骼树；Esc 取消";
   }
   function acceptBonePick(bone) {
     if (!picking || picking.project !== Project) return false;
@@ -4731,148 +4571,12 @@
   }
   function enterConfigMode(mode) {
     configMode = mode;
-    handleMode = mode === "ik" && selectedBones()[0]?.lattice_components?.ik
-      ? "target" : "translate";
+    if (mode === "ik") focusBones = false;
+    handleMode = "translate";
     Modes.options[`kasuga_${mode}_mode`].select();
     configPanel.folded = false;
     configPanel.update();
     refreshConfig(true);
-  }
-  function createRodControls() {
-    const rod = selectedBones()[0];
-    if (!rod) throw Error("先选中作为连杆的组");
-    stopPreview();
-    validate(capture());
-    const elements = [],
-      groups = [rod],
-      points = [];
-    rod.forEachChild((node) => {
-      if (node instanceof Cube) points.push(node.from, node.to);
-      else if (node.vertices) {
-        const rotation = new THREE.Euler(
-          ...node.rotation.map((v) => (v * Math.PI) / 180),
-          "ZYX",
-        );
-        for (const point of Object.values(node.vertices))
-          points.push(
-            new THREE.Vector3()
-              .fromArray(point)
-              .applyEuler(rotation)
-              .add(new THREE.Vector3().fromArray(node.origin))
-              .toArray(),
-          );
-      }
-    });
-    if (!points.length) throw Error("该组没有几何体；请手动创建杆端并设置枢轴");
-    const tipPosition = points.reduce(
-      (best, p) =>
-        distance(p, rod.origin) > distance(best, rod.origin) ? p : best,
-      rod.origin,
-    );
-    if (distance(tipPosition, rod.origin) < 0.001)
-      throw Error("杆长为零，请先设置连杆枢轴");
-    // The estimated endpoint is editable with the viewport gizmo; the original geometry is preserved.
-    Undo.initEdit({ groups, elements, outliner: true });
-    const unique = (base) => {
-      let name = base,
-        i = 2;
-      while (groupList().some((g) => g.name === name)) name = `${base}_${i++}`;
-      return name;
-    };
-    const tip = new Group({
-      name: unique(`${rod.name}_杆端`),
-      origin: tipPosition.slice(),
-    })
-      .addTo(rod)
-      .init();
-    const target = new Group({
-      name: unique(`${rod.name}_IK目标`),
-      origin: tipPosition.slice(),
-    }).init();
-    groups.push(tip, target);
-    tip.lattice_components = {
-      ik: { ...DEFAULT_IK, target: target.uuid, links: [{ bone: rod.uuid }] },
-    };
-    Undo.finishEdit("创建连杆 IK 控制点（杆端需校准）");
-    Project.saved = false;
-    selectBoneSet([tip.uuid]);
-    refreshConfig(true);
-    configPanel.node.querySelector(".kasuga-status").textContent =
-      "已创建杆端和目标。请先把杆端水滴移到真实销轴中心，再拖目标预览；刚性连杆不自动伸缩。";
-  }
-  function createIkTarget() {
-    const bones = selectedBones(), end = bones[0];
-    if (bones.length !== 1 || !(end.parent instanceof Group))
-      throw Error("请选择一根有父级的末端骨骼");
-    if (end.lattice_components?.ik) throw Error("已有 IK，请直接移动目标或调整链根");
-    stopPreview();
-    const data = capture();
-    validate(data);
-    const links = [];
-    for (let parent = end.parent; parent instanceof Group; parent = parent.parent)
-      links.unshift({ bone: parent.uuid });
-    Canvas.scene.updateMatrixWorld(true);
-    const position = Canvas.scene.worldToLocal(worldPoint(end)).toArray();
-    let name = `${end.name}_IK目标`, suffix = 2;
-    while (groupList().some((g) => g.name === name)) name = `${end.name}_IK目标_${suffix++}`;
-    const target = new Group({ name, origin: position }),
-      ik = { ...DEFAULT_IK, target: target.uuid, links };
-    data.bones.find((b) => b.id === end.uuid).components.ik = clone(ik);
-    data.bones.push({ id: target.uuid, name, parent: null, pivot: position, components: {} });
-    validate(data);
-    const groups = [end];
-    Undo.initEdit({ groups, outliner: true });
-    target.init();
-    groups.push(target);
-    end.lattice_components = { ...end.lattice_components, ik };
-    Undo.finishEdit("创建 Kasuga IK 目标与祖先链");
-    Project.saved = false;
-    handleMode = "target";
-    selectBoneSet([end.uuid]);
-    refreshConfig(true);
-    configPanel.node.querySelector(".kasuga-status").textContent =
-      `已创建 ${name}，关联 ${links.length} 根链节。拖动彩色箭头，再点“开始预览”。`;
-  }
-  function editDiamonds() {
-    const project = Project, ends = groupList().filter((g) => g.lattice_components?.ik);
-    if (ends.length < 2) throw Error("请先为两条独立分支配置 IK");
-    const current = clone(Project.lattice_metadata?.diamonds || []),
-      selected = selectedBones().filter((g) => g.lattice_components?.ik),
-      options = Object.fromEntries(ends.map((g) => [g.uuid, g.name]));
-    const dialog = new Dialog({
-      id: "kasuga_diamonds", title: "菱形闭环约束",
-      form: {
-        entry: {type:"select",label:"闭环",value:"",options:{"":"新增闭环",...Object.fromEntries(current.map((d)=>[d.id,d.id]))}},
-        first: {type:"select",label:"分支 A 的 IK 末端",options,value:selected[0]?.uuid || ends[0].uuid},
-        second: {type:"select",label:"分支 B 的 IK 末端",options,value:selected[1]?.uuid || ends[1].uuid},
-        iterations: {type:"number",label:"闭环迭代次数",value:64,min:1,max:256},
-        tolerance: {type:"number",label:"闭合误差 / px",value:0.01,min:0.000001,max:16},
-        remove: {type:"checkbox",label:"删除选中的闭环",value:false},
-      },
-      onFormChange(result) {
-        if (this.lastEntry === result.entry) return;
-        this.lastEntry = result.entry;
-        const value = current.find((d) => d.id === result.entry);
-        if (value) this.setFormValues({...value,remove:false});
-      },
-      onConfirm(result) {
-        guarded(() => {
-          if (Project !== project) throw Error("项目已切换");
-          const diamonds = current.filter((d) => d.id !== result.entry);
-          if (!result.remove) diamonds.push({
-            ...(current.find((d) => d.id === result.entry) || {}),
-            id: result.entry || guid(), first:result.first,second:result.second,
-            iterations:result.iterations,tolerance:result.tolerance,
-          });
-          const data = capture(); data.diamonds = diamonds; validate(data);
-          stopPreview();Undo.initEdit({lattice_metadata:true});
-          Project.lattice_metadata = {...Project.lattice_metadata,diamonds};
-          Undo.finishEdit("编辑 Kasuga 菱形闭环");Project.saved=false;
-          this.hide();refreshConfig(true);
-        })();
-      },
-    });
-    dialog.show();
   }
   function disposeEditor() {
     if (!editor) return;
@@ -4910,10 +4614,11 @@
   }
   function rebuildEditor() {
     if (drag) return;
+    if (typeof THREE === "undefined" || typeof Canvas === "undefined") return;
     disposeEditor();
     if (!inConfigMode()) return;
     const overlay = new THREE.Group();
-    overlay.name = "Kasuga configuration handles";
+    overlay.name = "Lattice configuration handles";
     overlay.no_export = true;
     Canvas.scene.add(overlay);
     editor = {
@@ -4944,13 +4649,7 @@
       if (selected.parent instanceof Group) related.add(selected.parent);
       for (const child of selected.children)
         if (child instanceof Group) related.add(child);
-      const ids = [
-        selected.lattice_components?.ik?.target,
-        selected.lattice_components?.physics?.parent_body,
-        ...(selected.lattice_components?.ik?.links || []).map(
-          (link) => link.bone,
-        ),
-      ];
+      const ids = [selected.lattice_components?.physics?.parent_body];
       ids.forEach((id) => {
         const match = groupList().find((g) => g.uuid === id);
         if (match) related.add(match);
@@ -4988,12 +4687,7 @@
     }
     const selected = selectedBones(),
       first = selected[0];
-    let controlled = first;
-    if (configMode === "ik" && (handleMode === "target" || preview))
-      controlled =
-        groupList().find(
-          (g) => g.uuid === first?.lattice_components?.ik?.target,
-        ) || first;
+    const controlled = configMode === "physics" ? first : null;
     editor.controlled = controlled;
     overlay.add(editor.handleRoot);
     if (controlled) {
@@ -5179,6 +4873,7 @@
       )
         return;
     }
+    if (configMode !== "physics") return;
     const controlled = handles.length ? editor.controlled : bone;
     if (!controlled) return;
     beginDrag(
@@ -5189,6 +4884,7 @@
     );
   }
   function beginDrag(bone, view, event, axis) {
+    if (configMode !== "physics") return;
     const wasPreview = !!preview;
     if (preview?.libIk) preview.restore(); else stopPreview();
     updateEditor();
@@ -5298,18 +4994,6 @@
             );
         } else p.position = add(p.position ?? [0, 4, 0], localDelta.toArray());
         bone.lattice_components = { ...clone(original.components), physics: p };
-      } else {
-        const parentQ =
-          bone.mesh.parent?.getWorldQuaternion(new THREE.Quaternion()) ??
-          new THREE.Quaternion();
-        bone.origin.splice(
-          0,
-          3,
-          ...add(
-            original.origin,
-            delta.clone().applyQuaternion(parentQ.invert()).toArray(),
-          ),
-        );
       }
     }
     Canvas.updateAll();
@@ -5328,7 +5012,7 @@
     }
     if (!commit || !d.moved) Undo.cancelEdit(true);
     else {
-      Undo.finishEdit("拖动 Kasuga 配置手柄");
+      Undo.finishEdit("拖动 Lattice 配置手柄");
       Project.saved = false;
     }
     Canvas.updateAll();
@@ -5400,7 +5084,7 @@
       const config = JSON.parse(localStorage.getItem(key) || "null");
       if (config) syncConfigs.set(Project, config);
     } catch (error) {
-      console.warn("[Kasuga] Invalid local sync settings", error);
+      console.warn("[Lattice] Invalid local sync settings", error);
     }
   }
   function syncToGame(project, config = syncConfigs.get(project)) {
@@ -5457,7 +5141,7 @@
     const outlinerStyle = Blockbench.addCSS(nativeIkOutlinerCss());
     configDisposers.push(() => outlinerStyle.delete());
     const tool = new Tool("kasuga_config_tool", {
-      name: "Kasuga 骨骼配置",
+      name: "Lattice 骨骼配置",
       icon: "account_tree",
       modes: ["kasuga_ik_mode", "kasuga_physics_mode"],
       transformerMode: "hidden",
@@ -5497,7 +5181,7 @@
       outliner.condition = oldCondition;
     });
     configPanel = new Panel("kasuga_components", {
-      name: "Kasuga 骨骼组件",
+      name: "Lattice 骨骼组件",
       icon: "tune",
       condition: () => !!Project && (inConfigMode() || Modes.edit),
       resizable: true,
@@ -5604,7 +5288,7 @@
   let lightDialog;
   function editLight() {
     const node = Locator.selected?.find((entry) => entry.lattice_light?.type);
-    if (!node) throw Error("请先选中 Kasuga 光源定位点。");
+    if (!node) throw Error("请先选中 Lattice 光源定位点。");
     stopPreview();
     validate(capture());
     lightDialog?.delete();
@@ -5633,7 +5317,7 @@
           values.color = typeof values.color === "string" ? values.color : values.color.toHexString();
           const next = {...light, ...values};
           if (!use_temperature) delete next.temperature;
-          saveNode(node, "lattice_light", next, "编辑 Kasuga 光源");
+          saveNode(node, "lattice_light", next, "编辑 Lattice 光源");
           this.hide();
         })();
       },
@@ -5653,14 +5337,14 @@
       .addTo(parent || "root").init();
     objects.push(light);
     light.select();
-    Undo.finishEdit("放置 Kasuga 光源");
+    Undo.finishEdit("放置 Lattice 光源");
     Project.saved = false;
     editLight();
   }
   let emitterDialog;
   function editEmitter() {
     const node = Locator.selected?.find((l) => l.lattice_emitter?.particle);
-    if (!node) throw Error("请先选中 Kasuga 粒子源定位点。");
+    if (!node) throw Error("请先选中 Lattice 粒子源定位点。");
     stopPreview();
     validate(capture());
     const e = node.lattice_emitter,
@@ -5803,7 +5487,7 @@
               space,
               particle: { ...p, ...particle },
             },
-            "编辑 Kasuga 粒子源",
+            "编辑 Lattice 粒子源",
           );
           this.hide();
         })();
@@ -5845,7 +5529,7 @@
       .init();
     l.select();
     objects.push(l);
-    Undo.finishEdit("新增 Kasuga 粒子源");
+    Undo.finishEdit("新增 Lattice 粒子源");
     editEmitter();
   }
   function editJson() {
@@ -5870,7 +5554,7 @@
             node,
             property,
             JSON.parse(result.json),
-            "编辑 Kasuga 组件 JSON",
+            "编辑 Lattice 组件 JSON",
           );
           this.hide();
         })();
@@ -5947,7 +5631,7 @@
           (item.rotation && !item.rotation.every((v, i) => v === item.node.rotation[i]))) item.node.preview_controller?.updateTransform(item.node);
     };
     const overlay = new THREE.Group();
-    overlay.name = "Kasuga component preview";
+    overlay.name = "Lattice component preview";
     overlay.no_export = true;
     Canvas.scene.add(overlay);
     const canvas = document.createElement("canvas");
@@ -5972,7 +5656,7 @@
       object.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({color, wireframe: true, transparent: true, opacity: .6, depthWrite: false})));
       object.add(new THREE.PointLight(color, light.intensity ?? 4, light.range ?? 256, 2));
       object.visible = light.enabled !== false;
-      object.name = "Kasuga light: " + light.id;
+      object.name = "Lattice light: " + light.id;
       overlay.add(object);
       lightPreviews.push({node, object});
     }
@@ -6416,10 +6100,10 @@
     listeners.push(() => target.removeListener(event, callback));
   }
   Plugin.register("kasuga_model_components", {
-    title: "Kasuga Model Components",
-    author: "KasugaLib contributors",
+    title: "Lattice Model Components",
+    author: "Lattice contributors",
     description:
-      "骨骼 IK、物理、粒子源、可调色光源与 Blockbench 预览；三种 Minecraft JSON 格式内嵌组件。",
+      "Lattice：骨骼 IK、物理、粒子源、可调色光源与 Blockbench 预览；三种 Minecraft JSON 格式内嵌组件。",
     icon: "account_tree",
     version: "0.5.0",
     min_version: "4.12.0",
@@ -6458,21 +6142,21 @@
         }
       });
       for (const [id, name, icon, fn] of [
-        ["kasuga_ik", "Kasuga：编辑 IK", "account_tree", editIk],
+        ["kasuga_ik", "Lattice：编辑 IK", "account_tree", editIk],
         [
           "kasuga_physics",
-          "Kasuga：编辑物理骨骼",
+          "Lattice：编辑物理骨骼",
           "sports_baseball",
           editPhysics,
         ],
-        ["kasuga_add_emitter", "Kasuga：新增粒子源", "flare", addEmitter],
-        ["kasuga_edit_emitter", "Kasuga：编辑粒子源", "tune", editEmitter],
-        ["kasuga_add_light", "Kasuga：放置光源", "lightbulb", addLight],
-        ["kasuga_edit_light", "Kasuga：编辑光源", "tune", editLight],
-        ["kasuga_component_json", "Kasuga：组件 JSON", "code", editJson],
+        ["kasuga_add_emitter", "Lattice：新增粒子源", "flare", addEmitter],
+        ["kasuga_edit_emitter", "Lattice：编辑粒子源", "tune", editEmitter],
+        ["kasuga_add_light", "Lattice：放置光源", "lightbulb", addLight],
+        ["kasuga_edit_light", "Lattice：编辑光源", "tune", editLight],
+        ["kasuga_component_json", "Lattice：组件 JSON", "code", editJson],
         [
           "kasuga_preview",
-          "Kasuga：开始 / 停止预览",
+          "Lattice：开始 / 停止预览",
           "play_arrow",
           startPreview,
         ],
