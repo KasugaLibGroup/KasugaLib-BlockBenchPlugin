@@ -52,8 +52,11 @@ test('the pinned six-hinge fixture matches the Java DLS angles and TCP within 1e
   const goal={position:[.7824196174197007,2.8641946109428096,.05289743241592125],orientation:[.4007671707082915,.4947978858719622,.011223663952347087,.7709959509534356]}, result=runtime.solve(goal,ik.asset.targets[0]);
   const java=[.43821162,.25481504,-.49467784,.2642447,.0495409,.19428922];
   assert.equal(result.status,'SATISFIED'); assert.equal(result.iterations,21);
-  // Exact pre-multi-axis plugin output, independently recorded at the pinned head.
-  assert.deepEqual(result.angles,[.43820492077795603,.25481565321123484,-.4946814033314887,.2642385293755875,.04954353608415547,.19429347320475648]);
+  // Same pre-multi-axis plugin output recorded at the pinned head, compared with a small tolerance
+  // because cross-platform Math.atan2/trig can differ by ~1 ulp (~1e-15).
+  const recorded=[.43820492077795603,.25481565321123484,-.4946814033314887,.2642385293755875,.04954353608415547,.19429347320475648];
+  assert.equal(result.angles.length,6);
+  recorded.forEach((v,i)=>assert.ok(Math.abs(result.angles[i]-v)<1e-9,`angles[${i}]: ${result.angles[i]} != ${v}`));
   result.angles.forEach((v,i)=>assert.ok(Math.abs(v-java[i])<1e-3));
   const expected=runtime.evaluate(java);
   assert.ok(Math.hypot(...result.position.map((v,i)=>v-expected.position[i]))<1e-3);
