@@ -71,7 +71,7 @@ const output = path.resolve(process.env.KASUGA_QJ_OUTPUT || 'build/reports/qj-de
    }
    union.rotation.fill(0);
    const locked=bone=>({bone:bone.uuid,min:[0,0,0],max:[0,0,0]}), free=bone=>({bone:bone.uuid,min:[-180,0,0],max:[180,0,0]});
-   const ik=(end,target,links)=>{end.kasuga_components={ik:{target:target.uuid,links,iterations:128,tolerance:0.001,max_step:180}}};
+   const ik=(end,target,links)=>{end.lattice_components={ik:{target:target.uuid,links,iterations:128,tolerance:0.001,max_step:180}}};
    const wheel=byName('wheel_group'), rod=byName('pianxingan'), rocker=byName('yueyanban');
    rod.origin.splice(0,3,-22.2,17.599619469809173,-3.608715574274771);rod.addTo(wheel);
    const ground=group('qj_eccentric_ground',wheel.origin.slice());rocker.addTo(ground);
@@ -85,12 +85,12 @@ const output = path.resolve(process.env.KASUGA_QJ_OUTPUT || 'build/reports/qj-de
    const k=[-20.9,14.125,55.3], kg=group('qj_combination_goal',k.slice()),
     ka=group('qj_combination_tip',k.slice(),lever),kb=group('qj_union_tip',k.slice(),union);
    ik(ka,kg,[locked(ga),free(lever)]);ik(kb,kg,[locked(gb),free(union)]);
-   Project.kasuga_metadata={version:1,diamonds:[
+   Project.lattice_metadata={version:1,diamonds:[
     {id:'qj_eccentric_diamond',first:rodTip.uuid,second:rockerTip.uuid,iterations:256,tolerance:0.01},
     {id:'qj_combination_diamond',first:ka.uuid,second:kb.uuid,iterations:256,tolerance:0.01},
    ],demo:{clip:'qj.running',wheel_period:2,input:{bone:input.uuid,name:'acceleration',range:[0,1],position_scale:8,description:'Active combination-link speed setting; authored position input'}}};
    for(const [suffix,x,parent,angle] of [['left',-23,byName('qigang'),90],['right',23,byName('qigang2'),-90]])
-    new Locator({name:`qj_steam_${suffix}`,position:[x,12,70],rotation:[0,0,angle],kasuga_emitter:{rate:32,max_particles:128,space:'world',particle:{lifetime:1.2,speed:9,spread:24,size:1.8,color:'#f4f4f4',gravity:[0,10,0]}}}).addTo(parent).init();
+    new Locator({name:`qj_steam_${suffix}`,position:[x,12,70],rotation:[0,0,angle],lattice_emitter:{rate:32,max_particles:128,space:'world',particle:{lifetime:1.2,speed:9,spread:24,size:1.8,color:'#f4f4f4',gravity:[0,10,0]}}}).addTo(parent).init();
    for(const animation of Animation.all.slice())animation.remove();
    const clip=new Animation({name:'qj.running',loop:'loop',length:duration,snapping:fps,animators:tracks}).add();clip.select();
    Canvas.updateAll();KasugaModelComponents.validate(KasugaModelComponents.capture());

@@ -1,7 +1,7 @@
 {
   "name": "kasugalib-blockbench-plugin",
   "version": "0.5.0",
-  "description": "Blockbench plugin for editing Kasuga model components",
+  "description": "Blockbench plugin for editing Lattice model components",
   "private": true,
   "engines": {
     "node": ">=20"

@@ -1,6 +1,9 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const core = require("../kasuga_model_components.js");
+require("./ik-authoring.test.cjs");
+require("./ik-preview.test.cjs");
+require("./ik-gizmo.test.cjs");
 const rig = () => ({
   version: 1,
   bones: [
@@ -58,7 +61,7 @@ test("lights preserve color and authoring metadata and reject broken references 
   for (const kind of ["bbmodel", "java", "bedrock"]) {
     const model = kind === "bedrock" ? {"minecraft:geometry": [{bones: []}]} : {elements: []};
     core.attachExtension(model, data, kind);
-    const stored = kind === "bedrock" ? model["minecraft:geometry"][0].kasuga_lib : model.kasuga_lib;
+    const stored = kind === "bedrock" ? model["minecraft:geometry"][0].lattice : model.lattice;
     assert.deepEqual(stored.lights, data.lights);
   }
 });
@@ -128,22 +131,15 @@ test("batch component patches preserve unrelated bone data", () => {
     }),
   );
   assert.deepEqual(data, snapshot);
-  assert.throws(() =>
-    core.applyComponentBatch(data, ["tip", "mid"], "ik", {
-      fields: { root: true, target: true },
-      values: { root: "mid", target: "target" },
-    }),
+  assert.throws(
+    () =>
+      core.applyComponentBatch(data, ["tip", "mid"], "ik", {
+        fields: { root: true, target: true },
+        values: { root: "mid", target: "target" },
+      }),
+    /unsupported component mode ik/,
   );
   assert.deepEqual(data, snapshot);
-  const limited = rig();
-  limited.bones[2].components.ik.links[0].min = [-90, -90, -90];
-  limited.bones[2].components.ik.links[0].max = [30, 40, 50];
-  const next = core.applyComponentBatch(limited, ["tip"], "ik", {
-    fields: { minimum: true },
-    values: { minimum: [-10, -20, -30] },
-  });
-  assert.deepEqual(next.bones[2].components.ik.links[0].max, [30, 40, 50]);
-  assert.equal(next.bones[2].components.ik.target, "target");
 });
 
 test("live pack publications preserve native JSON and reject path escapes", () => {
@@ -155,13 +151,13 @@ test("live pack publications preserve native JSON and reject path escapes", () =
     const model = {
         meta: { format_version: "5.0" },
         native: { keep: true },
-        kasuga_lib: rig(),
+        lattice: rig(),
       },
       config = { directory, resource: "demo:models/example.bbmodel" };
     const output = core.writeLivePack(fs, path, config, model);
     assert.deepEqual(JSON.parse(fs.readFileSync(output, "utf8")), model);
     const manifest = JSON.parse(
-      fs.readFileSync(path.join(directory, ".kasuga-sync.json"), "utf8"),
+      fs.readFileSync(path.join(directory, ".lattice-sync.json"), "utf8"),
     );
     assert.equal(manifest.version, 1);
     assert.equal(manifest.resource, config.resource);
@@ -184,14 +180,14 @@ test("live pack publications preserve native JSON and reject path escapes", () =
     );
     assert.equal(
       JSON.parse(
-        fs.readFileSync(path.join(directory, ".kasuga-sync.json"), "utf8"),
+        fs.readFileSync(path.join(directory, ".lattice-sync.json"), "utf8"),
       ).generation,
       manifest.generation,
     );
     assert.deepEqual(
       JSON.parse(
         fs.readFileSync(
-          path.join(directory, "assets/kasuga_live/models/model_proxy.json"),
+          path.join(directory, "assets/lattice_live/models/model_proxy.json"),
           "utf8",
         ),
       ),
@@ -373,8 +369,8 @@ test("extension attachment changes only the namespaced key in every format", () 
     core.attachExtension(model, rig(), kind);
     const container =
       kind === "bedrock" ? model["minecraft:geometry"][0] : model;
-    assert.deepEqual(container.kasuga_lib, rig());
-    delete container.kasuga_lib;
+    assert.deepEqual(container.lattice, rig());
+    delete container.lattice;
     assert.deepEqual(model, original);
   }
 });

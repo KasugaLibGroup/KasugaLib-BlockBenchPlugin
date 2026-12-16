@@ -7,10 +7,10 @@ const probe=f=>Number(run('ffprobe',['-v','error','-show_entries','format=durati
 const steps=[
  ['01 · 打开配置好的 QJ 工程','载入 qj_bogey_main，选择 qj.running 动画。车轮每两秒转一圈，连杆由 IK 和两组菱形约束联动。'],
  ['02 · 车轮转角与主动调速输入','车轮使用数值旋转关键帧。qj_input_acceleration 显示调速输入；结合杆的位置通道可由加速度控制器主动写入，随后再求解 IK。'],
- ['03 · 主连杆 IK','选择 qj_main_rod_tip，打开 IK 配置。目标是轮上的曲柄销；主连杆只开放 X 轴转动，保持固定杆长。'],
- ['04 · 两条分支组成菱形闭环','展开高级设置，打开菱形闭环约束。选择两条分支的 IK 末端；支点锁定，允许杆件转动，主动输入的位置保持不变。'],
+ ['03 · 主连杆 IK','选择 qj_main_rod_tip，打开 IK 配置页签。旧版 IK 数据仍参与预览求解；新链请在 lib IK 面板创建。'],
+ ['04 · 旧版闭环数据已只读','旧菱形闭环编辑器已移除；工程中既有的闭环数据继续参与 IK 预览与导出。'],
  ['05 · 汽缸白色蒸汽','选中汽缸下的 qj_steam_left，编辑粒子源。局部正 Y 是喷射方向。把每秒数量从三十二改为七十二，尺寸从一点八改为二点八。'],
- ['06 · 保存后同步到游戏','桌面版先设置同步目录和模型资源 ID。游戏执行 kasuga_models live start，再开启保存后自动同步。接下来展示实际发布触发的游戏热重载。'],
+ ['06 · 保存后同步到游戏','桌面版先设置同步目录和模型资源 ID。游戏执行 lattice_models live start，再开启保存后自动同步。接下来展示实际发布触发的游戏热重载。'],
 ];
 (async()=>{
  fs.mkdirSync(out,{recursive:true});const voices=[];
@@ -34,8 +34,8 @@ const steps=[
   },JSON.parse(fs.readFileSync(path.join(root,'qj_bogey_main-before.bbmodel'))));
   await chapter(0,async()=>{await page.evaluate(()=>{Timeline.setTime(0);Animator.preview();KasugaModelComponents.startPreview();Timeline.start()})});
   await chapter(1,async()=>{await page.evaluate(()=>Timeline.pause());await select('wheel_group');await pause(1600);await select('qj_input_acceleration');await page.evaluate(()=>{Timeline.setTime(2);Animator.preview()});await pause(1400);await select('jiehegan');await page.evaluate(()=>{Timeline.setTime(4);Animator.preview()})});
-  await chapter(2,async()=>{await page.evaluate(()=>Modes.options.edit.select());await select('qj_main_rod_tip');await page.evaluate(()=>BarItems.kasuga_ik.click());await pause(1800);await click(action('preview'))});
-  await chapter(3,async()=>{await select('qj_union_tip');await click(page.locator('[data-section="advanced"] > summary'));await click(action('diamonds'));await page.evaluate(()=>{const entry=Project.kasuga_metadata.diamonds.find(d=>d.id==='qj_combination_diamond');Dialog.open.setFormValues({entry:entry.id,...entry})});await pause(4000);await click(page.locator('#kasuga_diamonds .confirm_btn'))});
+  await chapter(2,async()=>{await page.evaluate(()=>Modes.options.edit.select());await select('qj_main_rod_tip');await page.evaluate(()=>BarItems.kasuga_ik.click());await pause(800);await page.evaluate(()=>BarItems.kasuga_preview.click());await pause(1800);if(!await page.evaluate(()=>!!KasugaModelComponents.preview))throw Error('preview did not start')});
+  await chapter(3,async()=>{await select('qj_union_tip');if(await page.locator('#panel_kasuga_components [data-action="diamonds"]').count())throw Error('legacy diamond editor must be removed');if(!await page.locator('#panel_kasuga_components').isVisible())throw Error('IK panel missing');await pause(4000)});
   await chapter(4,async()=>{await page.evaluate(()=>{KasugaModelComponents.stopPreview();Locator.all.find(l=>l.name==='qj_steam_left').select();BarItems.kasuga_edit_emitter.click()});await pause(1600);await page.locator('#kasuga_emitter .form_bar_rate').hover();await page.evaluate(()=>Dialog.open.setFormValues({rate:72}));await pause(1100);await page.locator('#kasuga_emitter .form_bar_size').hover();await page.evaluate(()=>Dialog.open.setFormValues({size:2.8}));await pause(1500);await click(page.locator('#kasuga_emitter .confirm_btn'));await page.evaluate(()=>{Modes.options.animate.select();Animation.all[0].select();KasugaModelComponents.startPreview();Timeline.start()})});
   await chapter(5,async()=>{await page.evaluate(()=>{Timeline.pause();KasugaModelComponents.stopPreview();Modes.options.edit.select()});await select('qj_main_rod_tip');await click(page.locator('#panel_kasuga_components details').filter({has:page.locator('summary',{hasText:'保存后同步到游戏'})}).locator('summary'));await pause(2500)});
   if(errors.length)throw Error(errors.join('\n'));

@@ -13,8 +13,8 @@ const duration = (file) => Number(run("ffprobe", ["-v", "error", "-show_entries"
 const steps = [
   ["01 · 打开演示工程", "安装插件后，打开演示工程。接下来只做三件事：创建 IK 目标，调整物理，再预览粒子。常用选项直接显示，高级参数默认收起。"],
   ["02 · 选择末端骨骼", "先在右侧大纲选择 tip，也就是骨骼链的末端。再切到 IK 配置模式。水滴的钝端是根部，尖端表示骨骼朝向。"],
-  ["03 · 一键创建 IK", "点击一键创建 IK 目标。插件会建立独立控制点，并自动关联父级骨骼链。不需要手动创建空组，也不用输入骨骼编号。"],
-  ["04 · 拖动目标并预览", "拖动彩色箭头移动目标，然后点击开始预览。模型会转动骨骼去靠近目标。目标超出杆长时，固定长度的骨骼不会自动伸长。"],
+  ["03 · 创建 lib IK 链", "在空白 IK 面板中打开创建窗口，选择链 base、独立 tip 和目标；目标留空时插件创建独立空 Group。"],
+  ["04 · IK 预览", "打开 IK 预览开关，模型会按 lib IK 资产求解并跟随目标；编辑器预览不写回绑定姿态。"],
   ["05 · 一键启用物理", "停止预览，选择 tail，切到物理配置。点击一键启用物理，先保留默认胶囊碰撞体，再调整质量和尺寸。"],
   ["06 · 修改后直接预览", "把质量改成二，角阻尼改成零点三五。直接点应用并预览，就能保存修改并查看摆动。单根骨骼不需要额外勾选每个参数。"],
   ["07 · 批量编辑与撤销", "按住 Shift 多选 base 和 tail。修改质量后，插件自动勾选这个字段。应用后，两根骨骼一起更新；一次撤销恢复整批修改，其他参数保留各自的值。"],
@@ -84,10 +84,10 @@ const steps = [
     // Start with the bundled geometry but no IK/physics, leaving the original fixture untouched.
     const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "../examples/rig.bbmodel"), "utf8"));
     for (const group of fixture.groups) {
-      group.kasuga_components = {};
+      group.lattice_components = {};
       if (group.name === "tail") group.rotation = [0, 0, -35];
     }
-    for (const b of fixture.kasuga_lib.bones) {
+    for (const b of fixture.lattice.bones) {
       b.components = {};
       if (b.name === "tail") b.rotation = [0, 0, -35];
     }
@@ -129,43 +129,36 @@ const steps = [
       await click(page.locator('#mode_selector li').filter({ hasText: 'IK 配置模式' }));
     });
     await chapter(2, async () => {
-      const count = await page.evaluate(() => Group.all.length);
-      await click(action("create-ik"));
-      assert.equal(await page.evaluate(() => Group.all.length), count + 1);
-      assert.equal(await page.evaluate(() => Group.all.find((g) => g.name === "tip").kasuga_components.ik.links.length), 2);
+      const text = await page.locator("#panel_kasuga_components").textContent();
+      assert.ok(/IK 配置/.test(text), "IK mode panel missing");
+      assert.ok(!/legacy IK|目标骨骼|链根骨骼|一键创建 IK 目标|菱形闭环/.test(text),
+        "legacy IK UI must be removed from IK mode");
+      await page.evaluate(() => KasugaModelComponents.createLibIk());
+      assert.ok(await page.evaluate(() => Dialog.open?.title?.includes("新建 lib IK")), "lib IK create dialog missing");
+      await page.evaluate(() => {
+        const byName = (name) => Group.all.find((g) => g.name === name);
+        Dialog.open.setFormValues({ id: "arm", base: byName("base").uuid, tip: byName("tip").uuid, goal: "" });
+        Dialog.open.confirm();
+      });
+      await pause(800);
+      assert.equal(await page.evaluate(() => Project.lattice_metadata?.ik?.asset.chains.length), 1);
     });
     await chapter(3, async () => {
-      const dragAxis = async (axis, dx, dy) => {
-      const p = await page.evaluate((axis) => {
-        Preview.selected.render();
-        const object = KasugaModelComponents.editor.handles.find((o) => o.userData.axis === axis && o.geometry.type !== "CylinderGeometry");
-        const point = object.getWorldPosition(new THREE.Vector3()).project(Preview.selected.camera), r = Preview.selected.canvas.getBoundingClientRect();
-        return { x: r.left + (point.x + 1) * r.width / 2, y: r.top + (1 - point.y) * r.height / 2 };
-      }, axis);
-      await page.mouse.move(p.x, p.y, { steps: 18 }); await pause(500);
-      await page.mouse.down(); await page.mouse.move(p.x + dx, p.y + dy, { steps: 65 }); await page.mouse.up();
-      };
-      const before = await page.evaluate(() => Group.all.find((g) => g.name === "tip_IK目标").origin.slice());
-      await dragAxis(0, 110, 0);
-      await dragAxis(1, 0, 110);
-      assert.notDeepEqual(await page.evaluate(() => Group.all.find((g) => g.name === "tip_IK目标").origin.slice()), before);
-      await click(action("preview"));
-      await pause(1800);
-      assert.ok(await page.evaluate(() => KasugaModelComponents.preview));
-      const error = await page.evaluate(() => {
-        const end = Group.all.find((g) => g.name === "tip"),
-          target = Group.all.find((g) => g.uuid === end.kasuga_components.ik.target);
-        return end.mesh.getWorldPosition(new THREE.Vector3()).distanceTo(
-          target.mesh.getWorldPosition(new THREE.Vector3()));
+      await page.evaluate(() => {
+        const input = document.getElementById("kasuga-lib-ik-preview");
+        if (!input) throw Error("lib IK preview toggle missing");
+        input.checked = true;
+        input.onchange();
       });
-      assert.ok(error < 0.1, `Tutorial IK did not reach its target: ${error}`);
+      await pause(1600);
+      assert.ok(await page.evaluate(() => KasugaModelComponents.preview?.libIk), "lib IK preview did not start");
     });
     await chapter(4, async () => {
-      await click(action("preview"));
+      await page.evaluate(() => KasugaModelComponents.stopPreview());
       await selectBone("tail");
       await click(action("physics-mode"));
       await click(action("enable-physics"));
-      assert.ok(await page.evaluate(() => Group.all.find((g) => g.name === "tail").kasuga_components.physics));
+      assert.ok(await page.evaluate(() => Group.all.find((g) => g.name === "tail").lattice_components.physics));
     });
     await chapter(5, async () => {
       await click(page.locator('[data-field="mass"] input[type="number"]'));
@@ -173,7 +166,7 @@ const steps = [
       await click(page.locator('[data-field="angular_damping"] input[type="number"]'));
       await page.locator('[data-field="angular_damping"] input[type="number"]').fill("0.35");
       await click(action("preview"));
-      assert.equal(await page.evaluate(() => Group.all.find((g) => g.name === "tail").kasuga_components.physics.mass), 2);
+      assert.equal(await page.evaluate(() => Group.all.find((g) => g.name === "tail").lattice_components.physics.mass), 2);
     });
     await chapter(6, async () => {
       await click(action("preview"));
@@ -182,11 +175,11 @@ const steps = [
       await click(page.locator('[data-field="mass"] input[type="number"]'));
       await page.locator('[data-field="mass"] input[type="number"]').fill("3");
       await click(action("apply")); await pause(1000);
-      assert.ok(await page.evaluate(() => Group.multi_selected.every((g) => g.kasuga_components.physics.mass === 3)));
+      assert.ok(await page.evaluate(() => Group.multi_selected.every((g) => g.lattice_components.physics.mass === 3)));
       await click(page.locator('#menu_bar > li').filter({ hasText: /^编辑$/ }));
       await click(page.locator('.contextMenu li[menu_item="undo"]'));
       await pause(700);
-      assert.equal(await page.evaluate(() => Group.all.find((g) => g.name === "tail").kasuga_components.physics.mass), 2);
+      assert.equal(await page.evaluate(() => Group.all.find((g) => g.name === "tail").lattice_components.physics.mass), 2);
     });
     await chapter(7, async () => {
       const id = await page.evaluate(() => Locator.all.find((l) => l.name === "exhaust").uuid);
@@ -210,9 +203,9 @@ const steps = [
     await chapter(9, async () => {
       await click(action("preview"));
       await click(page.locator('#panel_kasuga_components details').filter({ has: page.locator('summary', { hasText: "保存后同步到游戏" }) }).locator('summary'));
-      await page.evaluate(() => { document.getElementById("tutorial-subtitle").textContent = "保存工程 → 桌面版设置同步目录与资源 ID → 游戏执行 /kasuga_models live start → 开启保存后自动同步。网页版可编辑与预览，自动同步需桌面文件权限。"; });
+      await page.evaluate(() => { document.getElementById("tutorial-subtitle").textContent = "保存工程 → 桌面版设置同步目录与资源 ID → 游戏执行 /lattice_models live start → 开启保存后自动同步。网页版可编辑与预览，自动同步需桌面文件权限。"; });
       const saved = await page.evaluate(() => Codecs.project.compile({ raw: true }));
-      assert.ok(saved.kasuga_lib.bones.some((b) => b.components.ik));
+      assert.ok(saved.lattice.ik?.asset.chains.length === 1);
       fs.writeFileSync(path.join(output, "tutorial-result.bbmodel"), JSON.stringify(saved, null, 2));
     });
     assert.deepEqual(errors, []);
@@ -247,6 +240,6 @@ const steps = [
   run("ffmpeg", ["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", path.join(recording, "frames.txt"), "-i", path.join(recording, "narration.wav"), "-vf", "fps=25,scale=1920:1080", "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-af", "apad", "-shortest", "-movflags", "+faststart", video]);
   const report = { video, duration: duration(video), resolution: "1920x1080", voice, errors, chapters: chapters.map((c) => ({ title: c.title, start: Math.max(0, c.start / 1000 - base), duration: (c.end - c.start) / 1000 })) };
   fs.writeFileSync(path.join(output, "report.json"), JSON.stringify(report, null, 2));
-  fs.writeFileSync(path.join(output, "tutorial.md"), "# Kasuga Blockbench 快速上手\n\n录制于官方 Blockbench 5.2.2 网页构建；自动同步部分为入口说明，需桌面版与游戏客户端。\n\n" + report.chapters.map((c, i) => `- ${stamp(c.start).slice(3, 8).replace(",", ".")} ${c.title}\n  ${steps[i][1]}`).join("\n") + "\n");
+  fs.writeFileSync(path.join(output, "tutorial.md"), "# Lattice Blockbench 快速上手\n\n录制于官方 Blockbench 5.2.2 网页构建；自动同步部分为入口说明，需桌面版与游戏客户端。\n\n" + report.chapters.map((c, i) => `- ${stamp(c.start).slice(3, 8).replace(",", ".")} ${c.title}\n  ${steps[i][1]}`).join("\n") + "\n");
   console.log(JSON.stringify(report, null, 2));
 })().catch((error) => { console.error(error); process.exitCode = 1; });

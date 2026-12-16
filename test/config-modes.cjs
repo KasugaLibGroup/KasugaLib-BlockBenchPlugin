@@ -187,88 +187,6 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
         });
       });
       assert.equal(shape, true, "Rendered bone geometry must distinguish the root and tail");
-      await page.locator('[data-action="focus-bones"]').check();
-      await page.waitForTimeout(600);
-      const rod = filename.startsWith("qj")
-        ? "pianxingan"
-        : filename.startsWith("df11")
-          ? "dainji"
-          : "tip";
-      if (fixtureRoot && filename.startsWith("qj")) {
-        await page.locator('[data-section="advanced"] > summary').click();
-        await page.locator('[data-action="rod-controls"]').click();
-        await page.waitForTimeout(350);
-        const created = await page.evaluate((rod) => {
-          const tip = Group.all.find((g) => g.name === `${rod}_杆端`),
-            goal = Group.all.find((g) => g.name === `${rod}_IK目标`);
-          if (!tip || !goal) throw Error("Rod helper creation failed");
-          // For QJ the other eccentric-rod pin is represented by the exported mesh's own pivot.
-          if (rod === "pianxingan") {
-            const pin = Group.all
-              .find((g) => g.name === rod)
-              .children.find(
-                (n) =>
-                  n instanceof Mesh && n.origin[2] > 23 && n.origin[2] < 24,
-              );
-            if (pin) {
-              tip.origin.splice(0, 3, ...pin.origin);
-              goal.origin.splice(0, 3, ...pin.origin);
-              Canvas.updateAll();
-            }
-          }
-          window.__kasugaTip = tip.uuid;
-          return { tip: tip.name, target: goal.name };
-        }, rod);
-        await caption(
-          "点“目标骨骼 → 点选骨骼”，再点模型中的水滴；无需输入 UUID",
-        );
-        await page.locator('[data-action="pick-target"]').click();
-        await clickBone(created.target);
-        await page.locator('[data-action="apply"]').click();
-        const selected = await page.evaluate(() => Group.first_selected.uuid);
-        assert.equal(selected, await page.evaluate(() => window.__kasugaTip));
-        await page.waitForTimeout(800);
-        await page.locator('[data-action="move-target"]').click();
-        const before = await page.evaluate(
-          (name) => Group.all.find((g) => g.name === name).origin.slice(),
-          created.target,
-        );
-        await caption("拖动视口红色手柄移动 IK 目标；数值输入框依然保留");
-        await dragHandle(0, 55, -15);
-        const after = await page.evaluate(
-          (name) => Group.all.find((g) => g.name === name).origin.slice(),
-          created.target,
-        );
-        assert.notDeepEqual(
-          after,
-          before,
-          "real pointer drag did not move IK target",
-        );
-        // Check a preview pose changes while authored rotations remain untouched.
-        const evidence = await page.evaluate(async (rod) => {
-          const group = Group.all.find((g) => g.name === rod),
-            authored = group.rotation.slice();
-          KasugaModelComponents.startPreview();
-          await new Promise((resolve) => setTimeout(resolve, 300));
-          KasugaModelComponents.preview.tick();
-          const changed =
-            group.mesh.quaternion.angleTo(new THREE.Quaternion()) > 0.001;
-          if (!changed) throw Error("IK did not rotate the actual rod group");
-          if (JSON.stringify(group.rotation) !== JSON.stringify(authored))
-            throw Error("preview wrote authored pose");
-          return {
-            ikMoved: changed,
-            bones: Group.all.length,
-            elements: Outliner.elements.length,
-          };
-        }, rod);
-        await page.waitForTimeout(1000);
-        await page.screenshot({
-          path: path.join(output, filename + "-ik.png"),
-        });
-        await page.evaluate(() => KasugaModelComponents.stopPreview());
-        results.push({ filename, ...evidence });
-      }
       if (filename.startsWith("df11")) {
         await page.locator('[data-section="advanced"]').evaluate((node) => { node.open = true; });
         await caption(
@@ -306,14 +224,14 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       assert.equal(await page.evaluate(() => Modes.id), "kasuga_physics_mode");
       const before = await page.evaluate(() =>
         Group.multi_selected.map((g) =>
-          g.kasuga_components.physics.position.slice(),
+          g.lattice_components.physics.position.slice(),
         ),
       );
       await caption("拖动刚体位置手柄：批量更新局部参数；撤销一次恢复整批");
       await dragHandle(1, 0, -35);
       const after = await page.evaluate(() =>
         Group.multi_selected.map((g) =>
-          g.kasuga_components.physics.position.slice(),
+          g.lattice_components.physics.position.slice(),
         ),
       );
       assert.notDeepEqual(
@@ -329,7 +247,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       assert.deepEqual(
         await page.evaluate(() =>
           Group.multi_selected.map((g) =>
-            g.kasuga_components.physics.position.slice(),
+            g.lattice_components.physics.position.slice(),
           ),
         ),
         before,
@@ -340,7 +258,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       if (!fixtureRoot) {
         await dragHandle(1, 0, -70);
         const farther = await page.evaluate(() => Group.multi_selected.map((g) =>
-          g.kasuga_components.physics.position.slice()));
+          g.lattice_components.physics.position.slice()));
         const ratio = (farther[0][1] - before[0][1]) / (after[0][1] - before[0][1]);
         assert.ok(ratio > 1.6 && ratio < 2.5,
           `doubling the mouse distance must scale the movement, got ${ratio}`);
@@ -349,7 +267,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       }
       const cancelledStart = await page.evaluate(() =>
         Group.multi_selected.map((g) =>
-          g.kasuga_components.physics.position.slice(),
+          g.lattice_components.physics.position.slice(),
         ),
       );
       const cancelHandle = await projectObject("handle", "", 0);
@@ -363,7 +281,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       assert.deepEqual(
         await page.evaluate(() =>
           Group.multi_selected.map((g) =>
-            g.kasuga_components.physics.position.slice(),
+            g.lattice_components.physics.position.slice(),
           ),
         ),
         cancelledStart,
@@ -427,7 +345,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
     });
     assert.equal(
       await page.evaluate(
-        () => Locator.selected[0].kasuga_emitter.particle.color,
+        () => Locator.selected[0].lattice_emitter.particle.color,
       ),
       "#22aaff",
     );
