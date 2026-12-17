@@ -233,3 +233,60 @@ test('translation projection clamps each LIMITED axis inside the line search', (
   assert.notEqual(far.status, "SATISFIED");
   assert.equal(far.candidate[0], -2); assert.equal(far.candidate[1], -1);
 });
+test('target constant channels compose per-axis positions and whole orientation in the rig-root frame', () => {
+  const rigRoot = { position: [10, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  const goal = { position: [7, 7, 7], orientation: [0, 0, 0, 1], scale: 1 };
+  const target = {
+    id: "goal_target",
+    constant_channels: { px: true, py: false, pz: true, rx: false, ry: false, rz: false },
+    constant_pose: { position: [16, 32, 48], orientation: core.quaternionFromDegrees([0, 0, 45]) },
+  };
+  // rotZ90([1,2,3]) = [-2,1,3]; + rigRoot [10,0,0] = [8,1,3]; py keeps goal 7.
+  const composed = core.ikComposeTargetPose(goal, target, rigRoot);
+  assert.deepEqual(composed.position, [8, 7, 3]);
+  assert.deepEqual(composed.orientation, [0, 0, 0, 1]);
+  assert.equal(composed.scale, 1);
+  target.constant_channels.rx = target.constant_channels.ry = target.constant_channels.rz = true;
+  const oriented = core.ikComposeTargetPose(goal, target, rigRoot);
+  const expected = core.quaternionFromDegrees([0, 0, 135]);
+  oriented.orientation.forEach((v, i) => close(v, expected[i], 1e-9));
+  assert.deepEqual(goal.position, [7, 7, 7]);
+  assert.deepEqual(goal.orientation, [0, 0, 0, 1]);
+  // Absent or all-false channels return the input goal object unchanged.
+  assert.equal(core.ikComposeTargetPose(goal, { id: "plain" }, rigRoot), goal);
+  assert.equal(core.ikComposeTargetPose(goal, { id: "off",
+    constant_channels: { px: false, py: false, pz: false, rx: false, ry: false, rz: false } }, rigRoot), goal);
+});
+test('constant pose capture inverts the rig-root frame back to the goal pose after source_offset', () => {
+  const rigRoot = { position: [10, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  const goal = { position: [4, 5, 6], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  const offset = { position: [16, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 45]) };
+  const captured = core.ikConstantPoseFromGoal(rigRoot, goal, offset);
+  const target = {
+    id: "goal_target",
+    constant_channels: { px: true, py: true, pz: true, rx: true, ry: true, rz: true },
+    constant_pose: captured,
+  };
+  const composed = core.ikComposeTargetPose(goal, target, rigRoot);
+  // goal * offset: rotZ90([1,0,0]) = [0,1,0] added to [4,5,6]; quaternion rotZ135.
+  composed.position.forEach((v, i) => close(v, [4, 6, 6][i], 1e-9));
+  const expected = core.quaternionFromDegrees([0, 0, 135]);
+  composed.orientation.forEach((v, i) => close(v, expected[i], 1e-9));
+});
+test('constant channels pin px/pz and orientation while py follows the goal in a solve', () => {
+  const { runtime, target } = single(), angle = .4;
+  target.mask = mask(["px", "py", "pz", "rx", "ry", "rz"]);
+  target.constant_channels = { px: true, py: false, pz: true, rx: true, ry: true, rz: true };
+  target.constant_pose = {
+    position: [Math.cos(angle) * 16, 0, 0],
+    orientation: core.quaternionFromDegrees([0, 0, angle * 180 / Math.PI]),
+  };
+  const goal = { position: [100, Math.sin(angle), 5], orientation: core.quaternionFromDegrees([0, 0, 90]) };
+  const composed = core.ikComposeTargetPose(goal, target, { position: [0, 0, 0], orientation: [0, 0, 0, 1], scale: 1 });
+  composed.position.forEach((v, i) => close(v, [Math.cos(angle), Math.sin(angle), 0][i], 1e-12));
+  const result = runtime.solve(composed, target);
+  assert.equal(result.status, "SATISFIED");
+  assert.ok(Math.abs(result.angles[0] - angle) < 1e-4);
+  assert.ok(result.positionResidual < 1e-4);
+  assert.ok(result.orientationResidual < 1e-3);
+});

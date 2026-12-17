@@ -1334,3 +1334,129 @@ test("tree node clicks keep the current config mode while the outline button sti
   outlineButton.onclick();
   assert.deepEqual(h.modeSwitches, ["edit"]);
 });
+
+test("constant_channels validation accepts BONE targets and rejects malformed mixes", () => {
+  const constant = (overrides = {}) => ({
+    px: true, py: false, pz: true, rx: true, ry: true, rz: true, ...overrides,
+  });
+  const pose = () => ({ position: [160, 320, 0], orientation: [0, 0, 0, 1] });
+  const accepted = (mutate) => {
+    const d = fixture().data;
+    mutate(d.ik.asset.targets[0]);
+    return core.validate(d);
+  };
+  assert.equal(accepted(() => {}).ik.asset.targets[0].constant_channels, undefined);
+  assert.equal(accepted(() => {}).ik.asset.targets[0].constant_pose, undefined);
+  const added = core.appendIkTarget(fixture().ik, { id: "40000000-0000-4000-8000-000000000001", name: "spare" });
+  assert.equal(added.asset.targets[1].constant_channels, undefined);
+  assert.equal(added.asset.targets[1].constant_pose, undefined);
+  // All-false is valid without a pose; active channels require a valid pose.
+  accepted((t) => { t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); });
+  accepted((t) => { t.constant_channels = constant(); t.constant_pose = pose(); });
+  accepted((t) => { t.constant_channels = constant({ rx: false, ry: false, rz: false }); t.constant_pose = pose(); });
+  const changes = [
+    [t => { t.constant_channels = null; }, /constant_channels: object required/],
+    [t => { t.constant_channels = constant({ extra: true }); }, /constant_channels.extra: unsupported field/],
+    [t => { t.constant_channels = { px: true, py: false }; }, /constant_channels.pz: boolean required/],
+    [t => { t.constant_channels = constant({ px: 1 }); }, /constant_channels.px: boolean required/],
+    [t => { t.constant_channels = constant({ rz: false }); }, /constant_channels: rotation channels rx\/ry\/rz must be equal/],
+    [t => { t.constant_channels = constant(); }, /constant_pose: required/],
+    [t => { t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); t.constant_pose = pose(); }, /constant_pose: forbidden/],
+    [t => { t.constant_pose = pose(); }, /constant_pose: forbidden/],
+    [t => { t.constant_channels = constant(); t.constant_pose = { position: [0, 0], orientation: [0, 0, 0, 1] }; }, /constant_pose.position/],
+    [t => { t.constant_channels = constant(); t.constant_pose = { position: [0, 0, 0], orientation: [0, 0, 0, 0] }; }, /constant_pose.orientation/],
+    [t => { t.source_kind = "CONSTANT"; t.constant_channels = constant(); t.constant_pose = pose(); }, /constant_channels: only BONE/],
+    [t => { t.mode = "LEGACY_DIRECTION"; t.constant_channels = constant(); t.constant_pose = pose(); }, /constant_channels: only BONE/],
+  ];
+  for (const [change, error] of changes) {
+    const d = fixture().data; change(d.ik.asset.targets[0]);
+    assert.throws(() => core.validate(d), error);
+  }
+});
+
+test("constant channel toggle helper is atomic, whole-unit for rotation and clears both fields when off", () => {
+  const target = {
+    id: "goal_target",
+    mask: Object.fromEntries(["px", "py", "pz", "rx", "ry", "rz"].map(k => [k, true])),
+    weights: { position: 1, orientation: 1 },
+  };
+  let captures = 0;
+  const capture = () => { captures++; return { position: [16, 32, 48], orientation: [0, 0, 0, 1] }; };
+  core.ikSetTargetConstantChannel(target, "px", true, capture);
+  assert.equal(captures, 1);
+  assert.deepEqual(target.constant_channels, { px: true, py: false, pz: false, rx: false, ry: false, rz: false });
+  assert.deepEqual(target.constant_pose, { position: [16, 32, 48], orientation: [0, 0, 0, 1] });
+  core.ikSetTargetConstantChannel(target, "px", true, capture);
+  assert.equal(captures, 1);
+  core.ikSetTargetConstantChannel(target, "rz", true, capture);
+  assert.deepEqual(target.constant_channels, { px: true, py: false, pz: false, rx: true, ry: true, rz: true });
+  core.ikSetTargetConstantChannel(target, "px", false, capture);
+  assert.equal(target.constant_channels.px, false);
+  assert.ok(target.constant_pose);
+  core.ikSetTargetConstantChannel(target, "rx", false, capture);
+  assert.equal("constant_channels" in target, false);
+  assert.equal("constant_pose" in target, false);
+  assert.equal(captures, 1);
+  assert.ok(Object.values(target.mask).every(Boolean));
+  const bare = { id: "goal_target", mask: target.mask, weights: target.weights };
+  assert.throws(() => core.ikSetTargetConstantChannel(bare, "py", true), /constant_pose: required/);
+  assert.equal(bare.constant_channels, undefined);
+  assert.throws(() => core.ikSetTargetConstantChannel(bare, "py", true, () => { throw Error("goal missing"); }), /goal missing/);
+  assert.equal(bare.constant_channels, undefined);
+  assert.equal(bare.constant_pose, undefined);
+});
+
+test("constant target fields survive capture, hydrate, export and target id rename", () => {
+  const f = fixture(), t = f.asset.targets[0];
+  t.constant_channels = { px: true, py: false, pz: true, rx: true, ry: true, rz: true };
+  t.constant_pose = { position: [16, 32, 0], orientation: core.quaternionFromDegrees([10, 20, 30]) };
+  const ik = core.captureIk(f.asset, f.groups);
+  assert.deepEqual(copy(ik.asset.targets[0].constant_channels), t.constant_channels);
+  assert.deepEqual(copy(ik.asset.targets[0].constant_pose), t.constant_pose);
+  const h = host(f.groups, { ik }), root = new Node("section");
+  h.api.renderLibIk(root);
+  const targetSet = root.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 arm_goal"));
+  assert.ok(targetSet);
+  assert.match(targetSet.children[0].textContent, /常量 px\/pz\/rx\/ry\/rz/);
+  const label = (scope, text) => scope.querySelectorAll("label").find(n => n.textContent === text);
+  const idInput = label(targetSet, "目标 id").parentNode.querySelectorAll("input")[0];
+  idInput.value = "renamed_goal"; idInput.oninput();
+  const editCoord = (scope, text, values) => {
+    const row = scope.querySelectorAll("div").find(n => n.dataset.coordinateLabel === text);
+    assert.ok(row, text + " row");
+    const inputs = row.querySelectorAll(".nslide");
+    assert.equal(inputs.length, 3);
+    inputs.forEach((input, i) => { input.value = String(values[i]); input.oninput(); });
+  };
+  editCoord(targetSet, "constant_pose 位置", [32, 64, 16]);
+  editCoord(targetSet, "constant_pose 旋转", [0, 45, 0]);
+  const toggle = (text) => label(targetSet, text).parentNode.querySelectorAll("input")[0];
+  assert.equal(toggle("X 读常量").checked, true);
+  assert.equal(toggle("朝向读常量").checked, true);
+  const x = toggle("X 读常量"); x.checked = false; x.oninput();
+  const rotation = toggle("朝向读常量"); rotation.checked = false; rotation.oninput();
+  root.querySelector("form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(h.errors, []);
+  const captured = copy(h.api.capture().ik).asset.targets[0];
+  assert.equal(captured.id, "renamed_goal");
+  assert.equal(h.api.capture().ik.asset.chains[0].target_id, "renamed_goal");
+  assert.deepEqual(captured.constant_channels, { px: false, py: false, pz: true, rx: false, ry: false, rz: false });
+  assert.deepEqual(captured.constant_pose.position, [32, 64, 16]);
+  assert.deepEqual(captured.constant_pose.orientation, core.quaternionFromDegrees([0, 45, 0]));
+  assert.ok(Object.values(captured.mask).every(Boolean));
+  // Turning the final constant channel off deletes both fields on the live draft.
+  const next = new Node("section");
+  h.api.renderLibIk(next);
+  const nextSet = next.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 renamed_goal"));
+  const pz = label(nextSet, "Z 读常量").parentNode.querySelectorAll("input")[0];
+  assert.equal(pz.checked, true); pz.checked = false; pz.oninput();
+  next.querySelector("form").onsubmit({ preventDefault() {} });
+  const cleared = copy(h.api.capture().ik).asset.targets[0];
+  assert.equal("constant_channels" in cleared, false);
+  assert.equal("constant_pose" in cleared, false);
+  assert.ok(Object.values(cleared.mask).every(Boolean));
+  // Roundtrip through export remains exact.
+  const model = { elements: [] };
+  h.api.exportModel("bbmodel", { model });
+  assert.equal(core.validate(model.lattice), model.lattice);
+});

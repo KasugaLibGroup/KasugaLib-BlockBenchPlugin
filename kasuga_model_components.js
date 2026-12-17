@@ -507,6 +507,67 @@
     const yaw = Math.abs(m13) < 0.9999999 ? Math.atan2(2 * (z * w - x * y), 1 - 2 * (y * y + z * z)) : 0;
     return [roll, pitch, yaw].map(v => v * 180 / Math.PI);
   }
+  // Pose composition in block units (position in blocks, unit orientation, optional uniform scale).
+  function ikPoseMultiply(a, b) {
+    const q = ikQuatMultiply(a.orientation, b.orientation, [0, 0, 0, 1]),
+      n = Math.hypot(...q),
+      p = ikQuatRotate(a.orientation, mul(b.position, a.scale ?? 1), [0, 0, 0]);
+    return { position: add(a.position, p), orientation: q.map(v => v / n),
+      ...(a.scale === undefined ? {} : { scale: a.scale }) };
+  }
+  // Preview target pose: BONE goal pose (already source_offset-adjusted) overlaid with the
+  // selected constant channels. Plain targets return the input object unchanged.
+  function ikComposeTargetPose(goal, target, rigRootFrameWorld = identityPose()) {
+    const channels = target?.constant_channels;
+    if (!channels || !IK_MASK.some(k => channels[k] === true)) return goal;
+    const constant = target.constant_pose;
+    if (!constant) throw Error(`ik.asset.targets.${target.id ?? "?"}.constant_pose: required with active constant_channels`);
+    const fixed = ikPoseMultiply(rigRootFrameWorld, {
+      position: mul(constant.position, 1 / IK_PIXELS_PER_BLOCK),
+      orientation: constant.orientation,
+    });
+    return { ...goal,
+      position: goal.position.map((v, i) => channels[IK_MASK[i]] ? fixed.position[i] : v),
+      orientation: channels.rx ? fixed.orientation.slice() : goal.orientation.slice() };
+  }
+  // Authoring capture: inverse(rigRootFrameWorld) * (goalWorldPose * sourceOffset), stored
+  // in asset units (px). Rig-root frame is the world transform of the IK skeleton root's parent.
+  function ikConstantPoseFromGoal(rigRootFrameWorld, goalWorldPose, sourceOffset = identityPose()) {
+    const targetWorld = ikPoseMultiply(goalWorldPose, {
+      position: mul(sourceOffset.position, 1 / IK_PIXELS_PER_BLOCK),
+      orientation: sourceOffset.orientation,
+    });
+    const invRoot = ikQuatInverse(rigRootFrameWorld.orientation, [0, 0, 0, 1]),
+      local = ikQuatRotate(invRoot, sub(targetWorld.position, rigRootFrameWorld.position), [0, 0, 0])
+        .map(v => v / (rigRootFrameWorld.scale ?? 1) * IK_PIXELS_PER_BLOCK),
+      q = ikQuatMultiply(invRoot, targetWorld.orientation, [0, 0, 0, 1]),
+      n = Math.hypot(...q);
+    return { position: local, orientation: q.map(v => v / n) };
+  }
+  // Panel toggle: rotation is whole-unit (rx/ry/rz together); off-all removes both fields.
+  function ikSetTargetConstantChannel(target, channel, on, capture) {
+    if (!IK_MASK.includes(channel)) throw Error(`ik.asset.targets.${target?.id ?? "?"}.constant_channels: unknown channel ${channel}`);
+    if (typeof on !== "boolean") throw Error(`ik.asset.targets.${target?.id ?? "?"}.constant_channels.${channel}: boolean required`);
+    const next = Object.fromEntries(IK_MASK.map(key => [key, !!target.constant_channels?.[key]]));
+    if (channel === "rx" || channel === "ry" || channel === "rz") next.rx = next.ry = next.rz = on;
+    else next[channel] = on;
+    const active = IK_MASK.some(key => next[key]);
+    if (!active) {
+      delete target.constant_channels;
+      delete target.constant_pose;
+      return target;
+    }
+    let pose = target.constant_pose;
+    if (!pose) {
+      if (typeof capture !== "function")
+        throw Error(`ik.asset.targets.${target?.id ?? "?"}.constant_pose: required with active constant_channels`);
+      pose = capture();
+      if (!pose) throw Error(`ik.asset.targets.${target?.id ?? "?"}.constant_pose: capture returned no pose`);
+    }
+    target.constant_channels = next;
+    target.constant_pose = pose;
+    return target;
+  }
   function collectIkChain(bones, baseId, tipId, path = "ik.chain") {
     const byId = new Map(bones.map(b => [b.id, b])), tip = byId.get(tipId);
     if (!tip) throw Error(`${path}.effector_role: missing UUID ${tipId}`);
@@ -1300,15 +1361,30 @@
     const targets = new Map(), driven = new Set(), chainIds = new Set();
     for (const t of a.targets) {
       const path = `${p}.targets.${t?.id || "?"}`;
-      objectFields(t, ["id", "mode", "source_kind", "source_role", "source_offset", "mask", "weights"], path);
+      objectFields(t, ["id", "mode", "source_kind", "source_role", "source_offset", "constant_channels", "constant_pose", "mask", "weights"], path);
       identifier(t.id, `${path}.id`);
       if (targets.has(t.id)) throw Error(`${path}.id: duplicate target`);
       targets.set(t.id, t);
+      if (t.constant_channels !== undefined && (t.source_kind !== "BONE" || t.mode === "LEGACY_DIRECTION"))
+        throw Error(`${path}.constant_channels: only BONE targets without LEGACY_DIRECTION support constant channels`);
       if (t.mode !== "POSE" || t.source_kind !== "BONE") throw Error(`${path}: only POSE / BONE supported`);
       const goal = roleBone(t.source_role, `${path}.source_role`);
       if (goal.parent != null) throw Error(`${path}.source_role: goal must be an independent root Group`);
       if (bones.some(b => b.parent === goal.id)) throw Error(`${path}.source_role: goal Group must be empty`);
       validatePose(t.source_offset, `${path}.source_offset`);
+      if (t.constant_channels !== undefined) {
+        objectFields(t.constant_channels, IK_MASK, `${path}.constant_channels`);
+        for (const key of IK_MASK)
+          if (typeof t.constant_channels[key] !== "boolean") throw Error(`${path}.constant_channels.${key}: boolean required`);
+        if (!(t.constant_channels.rx === t.constant_channels.ry && t.constant_channels.ry === t.constant_channels.rz))
+          throw Error(`${path}.constant_channels: rotation channels rx/ry/rz must be equal`);
+      }
+      const constantActive = t.constant_channels !== undefined && IK_MASK.some(key => t.constant_channels[key]);
+      if (constantActive) {
+        if (t.constant_pose === undefined) throw Error(`${path}.constant_pose: required with active constant_channels`);
+        validatePose(t.constant_pose, `${path}.constant_pose`);
+      } else if (t.constant_pose !== undefined)
+        throw Error(`${path}.constant_pose: forbidden without active constant_channels`);
       objectFields(t.mask, IK_MASK, `${path}.mask`);
       for (const key of IK_MASK) if (typeof t.mask[key] !== "boolean") throw Error(`${path}.mask.${key}: boolean required`);
       if (!IK_MASK.some(key => t.mask[key])) throw Error(`${path}.mask: at least one channel required`);
@@ -1995,6 +2071,7 @@
     ikGizmoWorldPerPixel, ikGizmoWorldLength, ikRotationGizmoSpecs, ikTranslationGizmoSpecs,
     ikTranslationGizmoSegments,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
+    ikComposeTargetPose, ikConstantPoseFromGoal, ikSetTargetConstantChannel,
     IK_PIXELS_PER_BLOCK, projectHingeAngle, hingeLocalRotation, extractHingeAngle, createDlsRuntime,
     projectSphericalAngles, sphericalLocalRotation, extractSphericalAngles,
   };
@@ -3528,6 +3605,23 @@
             1,
             title,
           );
+        // Checkbox whose mutation runs through act() so capture failures surface as status.
+        const actionField = (label, value, fn, title) => {
+          const id = "kasuga-ik-field-" + ++ikInputSerial;
+          const labelNode = h("label", {
+            class: "kasuga-label",
+            attrs: { for: id, ...(title ? { title } : {}) },
+          }, label);
+          const input = h("input", {
+            attrs: { id, name: id, type: "checkbox" },
+            domProps: { checked: !!value },
+            on: {
+              input: (event) =>
+                this.act(() => this.changed(() => fn(!!(event || { target: input }).target.checked))),
+            },
+          });
+          return h("div", { class: "kasuga-field" }, [input, labelNode]);
+        };
         const treeNode = (key, label, symbol, children, set) => ({
           uuid: "kasuga-ik-" + key,
           name: label,
@@ -3623,9 +3717,39 @@
             h("fieldset", [h("legend", label), ...roleFields(role), ...fields]),
           ]);
         const targetRow = (key, t) => {
+          // Capture the goal's current scene pose in the IK skeleton root's parent frame.
+          // The scene object owns the live transform, including nested parent groups.
+          const captureConstantPose = () => {
+            const goalUuid = draft.role_bindings?.[t.source_role],
+              goal = groupList().find((g) => g.uuid === goalUuid);
+            if (!goal) throw Error(`ik.asset.targets.${t.id}.constant_pose: goal Group 未绑定，无法取常量姿态`);
+            const chain = a.chains.find((entry) => entry.target_id === t.id) ?? a.chains[0],
+              rootUuid = chain ? draft.role_bindings?.[chain.root] : undefined,
+              root = groupList().find((g) => g.uuid === rootUuid);
+            if (!root) throw Error(`ik.asset.targets.${t.id}.constant_pose: IK 链根 Group 未绑定，无法确定 rig-root 帧`);
+            if (typeof THREE === "undefined" || !goal.mesh || !root.mesh)
+              throw Error(`ik.asset.targets.${t.id}.constant_pose: 无法读取场景变换`);
+            const scenePose = (obj) => {
+              obj.updateMatrixWorld?.(true);
+              return {
+                position: obj.getWorldPosition(new THREE.Vector3()).multiplyScalar(1 / IK_PIXELS_PER_BLOCK).toArray(),
+                orientation: obj.getWorldQuaternion(new THREE.Quaternion()).toArray(),
+                scale: obj.getWorldScale(new THREE.Vector3()).x,
+              };
+            };
+            const rootFrame = root.mesh.parent ?? Project.model_3d;
+            if (!rootFrame) throw Error(`ik.asset.targets.${t.id}.constant_pose: 缺少场景根帧`);
+            return ikConstantPoseFromGoal(scenePose(rootFrame), scenePose(goal.mesh), t.source_offset);
+          };
+          const constantActive = !!t.constant_channels && IK_MASK.some((k) => t.constant_channels[k]);
+          const toggleConstant = (channel) => (value) => {
+            ikSetTargetConstantChannel(t, channel, value, captureConstantPose);
+          };
+          const constantChannels = IK_MASK.filter((k) => t.constant_channels?.[k]);
           const target = roleBranch(
             key,
-            "目标 " + t.id + " · " + IK_MASK.filter((k) => t.mask[k]).join(" / "),
+            "目标 " + t.id + " · " + IK_MASK.filter((k) => t.mask[k]).join(" / ") +
+              (constantChannels.length ? " · 常量 " + constantChannels.join("/") : ""),
             t.source_role,
             "flag",
             [
@@ -3663,6 +3787,40 @@
                 },
                 "°（XYZ）",
               ),
+              actionField("X 读常量", t.constant_channels?.px, toggleConstant("px"),
+                "开启后 X 使用 constant_pose，不再跟随目标 Group。"),
+              actionField("Y 读常量", t.constant_channels?.py, toggleConstant("py"),
+                "开启后 Y 使用 constant_pose，不再跟随目标 Group。"),
+              actionField("Z 读常量", t.constant_channels?.pz, toggleConstant("pz"),
+                "开启后 Z 使用 constant_pose，不再跟随目标 Group。"),
+              actionField("朝向读常量", t.constant_channels?.rx, toggleConstant("rx"),
+                "整组旋转读常量：rx/ry/rz 一起切换，不能逐轴混合。"),
+              ...(constantActive ? [
+                vectorField(
+                  "constant_pose 位置",
+                  t.constant_pose.position,
+                  (value) => {
+                    t.constant_pose.position = value;
+                  },
+                  1,
+                  "px（16 px = 1 方块），在 rig-root 帧内",
+                ),
+                rotationField(
+                  "constant_pose 旋转",
+                  t.constant_pose.orientation,
+                  (value) => {
+                    t.constant_pose.orientation = value;
+                  },
+                  "°（XYZ）",
+                ),
+                buttonNode(
+                  "从目标当前姿态取常量",
+                  () => this.changed(() => {
+                    t.constant_pose = captureConstantPose();
+                  }),
+                  "ik-target-constant-recapture",
+                ),
+              ] : []),
             ],
           );
           const referencedBy = a.chains.find((chain) => chain.target_id === t.id)?.id;
@@ -5818,6 +5976,13 @@
           offsetP = new THREE.Vector3().fromArray(target.source_offset.position).multiplyScalar(goal.scale / IK_PIXELS_PER_BLOCK).applyQuaternion(new THREE.Quaternion().fromArray(goal.orientation));
         goal.position = new THREE.Vector3().fromArray(goal.position).add(offsetP).toArray();
         goal.orientation = new THREE.Quaternion().fromArray(goal.orientation).multiply(offsetQ).toArray();
+        // Optional per-channel constants in the rig-root (skeleton root's parent) frame.
+        // Plain BONE targets keep the goal pose byte-for-byte.
+        if (target.constant_channels && IK_MASK.some(key => target.constant_channels[key])) {
+          const composed = ikComposeTargetPose(goal, target, worldPose(links[0].mesh.parent));
+          goal.position = composed.position;
+          goal.orientation = composed.orientation;
+        }
         const geometryError = links.some(g => ![g.mesh.scale.x, g.mesh.scale.y, g.mesh.scale.z].every(v => Number.isFinite(v) && v > 0) ||
           Math.abs(g.mesh.scale.x - g.mesh.scale.y) > 1e-4 || Math.abs(g.mesh.scale.x - g.mesh.scale.z) > 1e-4)
           ? "IK local 必须使用有限正统一 scale" : "";
