@@ -1430,6 +1430,10 @@ test("constant target fields survive capture, hydrate, export and target id rena
     assert.equal(inputs.length, 3);
     inputs.forEach((input, i) => { input.value = String(values[i]); input.oninput(); });
   };
+  const positionRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 位置"),
+    rotationRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 旋转");
+  assert.equal(positionRow.attributes["data-disabled-axes"], "y");
+  assert.equal(rotationRow.attributes["data-disabled-axes"], "");
   editCoord(targetSet, "constant_pose 位置", [32, 64, 16]);
   editCoord(targetSet, "constant_pose 旋转", [0, 45, 0]);
   const toggle = (text) => label(targetSet, text).parentNode.querySelectorAll("input")[0];
@@ -1443,7 +1447,7 @@ test("constant target fields survive capture, hydrate, export and target id rena
   assert.equal(captured.id, "renamed_goal");
   assert.equal(h.api.capture().ik.asset.chains[0].target_id, "renamed_goal");
   assert.deepEqual(captured.constant_channels, { px: false, py: false, pz: true, rx: false, ry: false, rz: false });
-  assert.deepEqual(captured.constant_pose.position, [32, 64, 16]);
+  assert.deepEqual(captured.constant_pose.position, [32, 32, 16]);
   assert.deepEqual(captured.constant_pose.orientation, core.quaternionFromDegrees([0, 45, 0]));
   assert.ok(Object.values(captured.mask).every(Boolean));
   // Turning the final constant channel off deletes both fields on the live draft.
@@ -1461,4 +1465,54 @@ test("constant target fields survive capture, hydrate, export and target id rena
   const model = { elements: [] };
   h.api.exportModel("bbmodel", { model });
   assert.equal(core.validate(model.lattice), model.lattice);
+});
+
+test("constant channel toggles render in one row and gate constant_pose axes and orientation", () => {
+  const f = fixture(), t = f.asset.targets[0];
+  t.constant_channels = { px: true, py: false, pz: true, rx: false, ry: false, rz: false };
+  t.constant_pose = { position: [16, 32, 48], orientation: [0, 0, 0, 1] };
+  const ik = core.captureIk(f.asset, f.groups), h = host(f.groups, { ik }), root = new Node("section");
+  h.api.renderLibIk(root);
+  const targetSet = root.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 arm_goal"));
+  assert.ok(targetSet);
+  const row = targetSet.querySelectorAll(".kasuga-constant-toggles")[0];
+  assert.ok(row, "single toggle row");
+  assert.ok(row.className.includes("kasuga-row"));
+  const inputs = row.querySelectorAll("input");
+  assert.equal(inputs.length, 4);
+  assert.deepEqual(inputs.map(input => input.type), ["checkbox", "checkbox", "checkbox", "checkbox"]);
+  assert.deepEqual(inputs.map(input => input.attributes["aria-label"]),
+    ["X 轴读常量", "Y 轴读常量", "Z 轴读常量", "朝向读常量"]);
+  assert.deepEqual(row.querySelectorAll("label").map(label => label.textContent),
+    ["X 读常量", "Y 读常量", "Z 读常量", "朝向读常量"]);
+  assert.equal(inputs[0].checked, true);
+  assert.equal(inputs[1].checked, false);
+  assert.equal(inputs[2].checked, true);
+  assert.equal(inputs[3].checked, false);
+  const positionRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 位置"),
+    rotationRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 旋转");
+  assert.equal(positionRow.attributes["data-disabled-axes"], "y");
+  assert.equal(rotationRow.attributes["data-disabled-axes"], "xyz");
+  assert.equal(positionRow.querySelectorAll(".kasuga-ik-coordinate-disabled").length, 1);
+  assert.equal(rotationRow.querySelectorAll(".kasuga-ik-coordinate-disabled").length, 3);
+});
+
+test("coordinate toolbar disabled axes ignore edits and follow setDisabledAxes", () => {
+  const h = host(fixture().groups), parent = new Node("section");
+  let values = [1, 2, 3];
+  const resource = h.api.mountCoordinateToolbar(parent, "门控坐标", () => values,
+    next => { values = copy(next); }, { panel: h.panel, disabledAxes: [false, true, false] });
+  assert.equal(resource.sliders[1].disabled, true);
+  assert.equal(resource.sliders[1].node.attributes["aria-disabled"], "true");
+  assert.equal(resource.sliders[0].disabled, false);
+  resource.sliders[1].change(n => n + 5);
+  assert.deepEqual(values, [1, 2, 3]);
+  resource.setDisabledAxes([true, false, false]);
+  assert.equal(resource.sliders[0].disabled, true);
+  assert.equal(resource.sliders[1].disabled, false);
+  resource.sliders[0].change(n => n + 5);
+  assert.deepEqual(values, [1, 2, 3]);
+  resource.sliders[1].change(n => n + 5);
+  assert.deepEqual(values, [1, 7, 3]);
+  resource.dispose();
 });

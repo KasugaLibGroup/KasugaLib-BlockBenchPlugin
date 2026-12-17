@@ -273,6 +273,65 @@ test('constant pose capture inverts the rig-root frame back to the goal pose aft
   const expected = core.quaternionFromDegrees([0, 0, 135]);
   composed.orientation.forEach((v, i) => close(v, expected[i], 1e-9));
 });
+test('computed target pose applies plain BONE source_offset without touching the rig-root frame', () => {
+  const goal = { position: [1, 2, 3], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 2 };
+  const target = {
+    id: "goal_target",
+    source_kind: "BONE",
+    mode: "POSE",
+    source_offset: { position: [16, 32, 0], orientation: core.quaternionFromDegrees([0, 0, 45]) },
+  };
+  const rigRoot = { position: [99, -8, 4], orientation: core.quaternionFromDegrees([0, 90, 0]), scale: 3 };
+  const pose = core.ikComputedTargetPoseWorld(goal, target, rigRoot);
+  // rotZ90([2,4,0]) = [-4,2,0] (scale 2); plus goal [1,2,3] = [-3,4,3]; orientation rotZ90*rotZ45 = rotZ135.
+  pose.position.forEach((v, i) => close(v, [-3, 4, 3][i], 1e-9));
+  const expected = core.quaternionFromDegrees([0, 0, 135]);
+  pose.orientation.forEach((v, i) => close(v, expected[i], 1e-9));
+  assert.equal(pose.scale, 2);
+  // Plain target equals explicit compose of goal * offset.
+  const offsetGoal = core.ikComputedTargetPoseWorld(goal, { id: "plain" }, rigRoot);
+  assert.deepEqual(offsetGoal.position, [1, 2, 3]);
+  assert.deepEqual(offsetGoal.orientation, goal.orientation);
+  assert.equal(offsetGoal.scale, 2);
+});
+test('computed target pose mixes per-axis constants and whole orientation in the rig-root frame', () => {
+  const goal = { position: [10, 20, 30], orientation: [0, 0, 0, 1], scale: 1 };
+  const rigRoot = { position: [2, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  const target = {
+    id: "goal_target",
+    source_offset: { position: [0, 0, 0], orientation: [0, 0, 0, 1] },
+    constant_channels: { px: true, py: false, pz: true, rx: false, ry: false, rz: false },
+    constant_pose: { position: [16, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 45]) },
+  };
+  // rigRoot * constant: rotZ90([1,0,0]) = [0,1,0]; + [2,0,0] = [2,1,0]; x/z fixed, y follows goal.
+  const mixed = core.ikComputedTargetPoseWorld(goal, target, rigRoot);
+  assert.deepEqual(mixed.position, [2, 20, 0]);
+  assert.deepEqual(mixed.orientation, [0, 0, 0, 1]);
+  target.constant_channels.rx = target.constant_channels.ry = target.constant_channels.rz = true;
+  const oriented = core.ikComputedTargetPoseWorld(goal, target, rigRoot);
+  assert.deepEqual(oriented.position, [2, 20, 0]);
+  const expected = core.quaternionFromDegrees([0, 0, 135]);
+  oriented.orientation.forEach((v, i) => close(v, expected[i], 1e-9));
+  // Source offset is rotated by the live goal and composed before constants.
+  const offsetGoal = { position: [0, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  target.source_offset = { position: [16, 0, 0], orientation: [0, 0, 0, 1] };
+  const viaOffset = core.ikComputedTargetPoseWorld(offsetGoal, target, rigRoot);
+  // goal*offset moves x=0,y=1,z=0; constants override x=2,z=0, keep y=1.
+  assert.deepEqual(viaOffset.position, [2, 1, 0]);
+  // And it agrees with the shared compose step used by the solver.
+  const manual = core.ikComposeTargetPose(core.ikComputedTargetPoseWorld(offsetGoal,
+    { id: "base", source_offset: target.source_offset }, rigRoot), target, rigRoot);
+  assert.deepEqual(manual.position, viaOffset.position);
+});
+test('constant_pose editable flags gate each position axis and the whole orientation unit', () => {
+  assert.deepEqual(core.ikConstantPoseEditable({ px: true, py: false, pz: true, rx: false, ry: false, rz: false }),
+    { position: [true, false, true], orientation: false });
+  assert.deepEqual(core.ikConstantPoseEditable({ px: false, py: true, pz: false, rx: true, ry: true, rz: true }),
+    { position: [false, true, false], orientation: true });
+  assert.deepEqual(core.ikConstantPoseEditable(undefined), { position: [false, false, false], orientation: false });
+  assert.deepEqual(core.ikConstantPoseEditable({ px: true, py: true, pz: true, rx: true, ry: true, rz: false }),
+    { position: [true, true, true], orientation: false });
+});
 test('constant channels pin px/pz and orientation while py follows the goal in a solve', () => {
   const { runtime, target } = single(), angle = .4;
   target.mask = mask(["px", "py", "pz", "rx", "ry", "rz"]);

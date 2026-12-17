@@ -530,6 +530,25 @@
       position: goal.position.map((v, i) => channels[IK_MASK[i]] ? fixed.position[i] : v),
       orientation: channels.rx ? fixed.orientation.slice() : goal.orientation.slice() };
   }
+  // Solver/marker shared target pose (block units): goal world pose composed with source_offset,
+  // then overlaid with active constant channels in the rig-root frame.
+  function ikComputedTargetPoseWorld(goalWorldPose, target, rigRootFrameWorld = identityPose()) {
+    const offset = target?.source_offset ?? identityPose();
+    const goal = ikPoseMultiply(goalWorldPose, {
+      position: mul(offset.position, 1 / IK_PIXELS_PER_BLOCK),
+      orientation: offset.orientation.slice(),
+    });
+    return ikComposeTargetPose(goal, target, rigRootFrameWorld);
+  }
+  // Per-axis editing flags for constant_pose: a position axis is editable only when its
+  // constant channel is on, and rotation only when the whole-unit orientation channel is on.
+  function ikConstantPoseEditable(channels) {
+    const on = (key) => channels?.[key] === true;
+    return {
+      position: [on("px"), on("py"), on("pz")],
+      orientation: on("rx") && on("ry") && on("rz"),
+    };
+  }
   // Authoring capture: inverse(rigRootFrameWorld) * (goalWorldPose * sourceOffset), stored
   // in asset units (px). Rig-root frame is the world transform of the IK skeleton root's parent.
   function ikConstantPoseFromGoal(rigRootFrameWorld, goalWorldPose, sourceOffset = identityPose()) {
@@ -2071,7 +2090,8 @@
     ikGizmoWorldPerPixel, ikGizmoWorldLength, ikRotationGizmoSpecs, ikTranslationGizmoSpecs,
     ikTranslationGizmoSegments,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
-    ikComposeTargetPose, ikConstantPoseFromGoal, ikSetTargetConstantChannel,
+    ikComposeTargetPose, ikComputedTargetPoseWorld, ikConstantPoseEditable,
+    ikConstantPoseFromGoal, ikSetTargetConstantChannel,
     IK_PIXELS_PER_BLOCK, projectHingeAngle, hingeLocalRotation, extractHingeAngle, createDlsRuntime,
     projectSphericalAngles, sphericalLocalRotation, extractSphericalAngles,
   };
@@ -2553,6 +2573,27 @@
       after() {},
       cancel() {},
     };
+    const disabledAxes = [0, 1, 2].map((i) => !!options.disabledAxes?.[i]);
+    const markDisabled = (slider, axis) => {
+      const disabled = disabledAxes[axis],
+        node = slider.node;
+      slider.disabled = disabled;
+      if (!node) return;
+      const className = "kasuga-ik-coordinate-disabled";
+      if (node.classList) node.classList[disabled ? "add" : "remove"](className);
+      else if (typeof node.className === "string") {
+        const names = new Set(node.className.split(/\s+/).filter(Boolean));
+        if (disabled) names.add(className);
+        else names.delete(className);
+        node.className = [...names].join(" ");
+      }
+      if (disabled) node.setAttribute?.("aria-disabled", "true");
+      else node.removeAttribute?.("aria-disabled");
+      if (node.dataset) node.dataset.disabled = disabled ? "true" : "false";
+      node.querySelectorAll?.("input").forEach?.((input) => {
+        input.disabled = disabled;
+      });
+    };
     const sliders = ["x", "y", "z"].map(
       (color, axis) =>
         new NumSlider(id + "_" + color, {
@@ -2563,6 +2604,7 @@
             (options.step || 1) *
             (event?.shiftKey ? 0.25 : event?.ctrlOrCmd ? 0.1 : 1),
           change: (modify) => {
+            if (disabledAxes[axis]) return;
             const values = get().slice();
             values[axis] = modify(values[axis]);
             change(values);
@@ -2572,8 +2614,9 @@
           onAfter: () => transaction.after(),
         }),
     );
-    sliders.forEach((slider) => {
+    sliders.forEach((slider, axis) => {
       slider.slider_vector = sliders;
+      markDisabled(slider, axis);
       const inner = slider.node.querySelector(".nslide"),
         lock = inner.requestPointerLock?.bind(inner);
       if (lock)
@@ -2612,6 +2655,10 @@
       sliders,
       update() {
         sliders.forEach((slider) => slider.update());
+      },
+      setDisabledAxes(next) {
+        for (let axis = 0; axis < 3; axis++) disabledAxes[axis] = !!next?.[axis];
+        sliders.forEach((slider, axis) => markDisabled(slider, axis));
       },
       dispose() {
         if (disposed) return;
@@ -2678,8 +2725,15 @@
       step: Number,
       transaction: Object,
       panel: Object,
+      disabledAxes: Array,
     },
     watch: {
+      disabledAxes: {
+        deep: true,
+        handler(next) {
+          this.coordinateResource?.setDisabledAxes(next);
+        },
+      },
       value: {
         deep: true,
         handler(next) {
@@ -2690,9 +2744,11 @@
       },
     },
     render(h) {
+      const disabled = this.disabledAxes || [false, false, false];
       return h("div", {
         attrs: {
           "data-coordinate-label": this.label,
+          "data-disabled-axes": disabled.map((off, i) => off ? "xyz"[i] : "").join(""),
           ...(this.title ? { title: this.title } : {}),
         },
       });
@@ -2707,11 +2763,12 @@
           this.coordinateValues = value;
           this.$emit("input", value);
         },
-        { step: this.step, transaction: this.transaction, panel: this.panel },
+        { step: this.step, transaction: this.transaction, panel: this.panel, disabledAxes: this.disabledAxes },
       );
     },
     updated() {
       this.coordinateValues = this.value.slice();
+      this.coordinateResource?.setDisabledAxes(this.disabledAxes);
       this.coordinateResource?.update();
     },
     beforeDestroy() {
@@ -2724,8 +2781,9 @@
   let libIkSelectionSync = null;
   // Reentrancy guard: tree click -> native outliner select must not feed back into tree sync.
   let ikSelectionSyncing = false;
-  let ikArrowOverlay = null;
+  let ikArrowOverlay = null, ikTargetMarkersSuppressed = false;
   const ikArrowObjects = new Map(), IK_ARROW_COLOR = 0xff8c00, IK_AXIS_COLOR = 0x00bcd4, IK_ARROW_LENGTH = 16;
+  const IK_TARGET_MARKER_COLOR = 0xffa500, IK_TARGET_MARKER_PIXELS = 6, IK_TARGET_MARKER_FALLBACK_RADIUS = 2;
   const ikGizmoScratch = {};
   // One native toolbar per plugin instance: a new Action or Toolbar on every panel
   // render would grow BarItems and Toolbars across plugin reloads.
@@ -2905,6 +2963,76 @@
     }
     return joints;
   }
+  // Live world pose in solver units (block units for position; model pixel scale kept).
+  function ikLiveWorldPose(obj) {
+    if (!obj?.getWorldPosition || !obj?.getWorldQuaternion) return null;
+    obj.updateMatrixWorld?.(true);
+    const p = obj.getWorldPosition(new THREE.Vector3()),
+      q = obj.getWorldQuaternion(new THREE.Quaternion()),
+      scale = obj.getWorldScale?.(new THREE.Vector3()).x ?? 1;
+    if (![p.x, p.y, p.z, q.x, q.y, q.z, q.w].every(Number.isFinite)) return null;
+    return {
+      position: [p.x / IK_PIXELS_PER_BLOCK, p.y / IK_PIXELS_PER_BLOCK, p.z / IK_PIXELS_PER_BLOCK],
+      orientation: [q.x, q.y, q.z, q.w],
+      scale: Number.isFinite(scale) && scale > 0 ? scale : 1,
+    };
+  }
+  function ikSelectedGoalTargets(currentState) {
+    if (!Project || configMode !== "ik" || ikTargetMarkersSuppressed || typeof THREE === "undefined") return [];
+    const sync = libIkSelectionSync;
+    const ik = sync && sync.project === Project && sync.draft ? sync.draft : Project.lattice_metadata?.ik;
+    if (!ik?.asset || !ik.role_bindings) return [];
+    const selectedNode = currentState?.selectedNode ?? sync?.state?.selectedNode ?? ikTreeState.get(Project)?.selectedNode;
+    const selectedIds = new Set();
+    const selectedGroups = new Set();
+    const addGroup = (node) => {
+      for (let current = node, depth = 0; current && depth < 64; depth++) {
+        if (typeof Group !== "undefined" && current instanceof Group) {
+          if (current.uuid) selectedGroups.add(current.uuid);
+          return;
+        }
+        current = current.parent && current.parent !== "root" ? current.parent : null;
+      }
+    };
+    if (typeof Group !== "undefined") {
+      for (const group of Group.multi_selected || []) addGroup(group);
+      if (Array.isArray(Group.first_selected))
+        for (const group of Group.first_selected) addGroup(group);
+      else if (Group.first_selected) addGroup(Group.first_selected);
+    }
+    if (typeof Outliner !== "undefined" && Array.isArray(Outliner.selected))
+      for (const node of Outliner.selected) addGroup(node);
+    const nativeSelectionActive = selectedGroups.size > 0;
+    for (const target of ik.asset.targets || []) {
+      const bound = ik.role_bindings[target.source_role];
+      if (bound && selectedGroups.has(bound)) selectedIds.add(target.id);
+    }
+    if (selectedNode) {
+      const linkedChain = (ik.asset.chains || []).find((chain) => selectedNode === chain.id + ":target");
+      const directTargets = [];
+      if (linkedChain) {
+        const target = (ik.asset.targets || []).find((t) => t.id === linkedChain.target_id);
+        if (target) directTargets.push(target);
+      }
+      if (selectedNode.startsWith("orphan:")) {
+        const target = (ik.asset.targets || []).find((t) => t.id === selectedNode.slice("orphan:".length));
+        if (target) directTargets.push(target);
+      }
+      for (const target of directTargets) {
+        const bound = ik.role_bindings[target.source_role];
+        if (!nativeSelectionActive || (bound && selectedGroups.has(bound))) selectedIds.add(target.id);
+      }
+    }
+    return (ik.asset.targets || []).filter((target) => selectedIds.has(target.id))
+      .map((target) => ({ target, ik }));
+  }
+  function ikTargetRigRootFrame(ik, target) {
+    const chain = (ik.asset.chains || []).find((entry) => entry.target_id === target.id) ?? ik.asset.chains?.[0],
+      rootUuid = chain ? ik.role_bindings?.[chain.root] : undefined,
+      root = groupList().find((group) => group.uuid === rootUuid),
+      frame = root?.mesh?.parent ?? (typeof Project !== "undefined" ? Project.model_3d : null);
+    return frame?.getWorldPosition && frame?.getWorldQuaternion ? frame : null;
+  }
   function ikPrepareGizmoObject(object, name) {
     object.name = name;
     object.no_export = true;
@@ -2969,8 +3097,8 @@
       clearIkArrows();
       return;
     }
-    const joints = ikSelectedGizmoJoints();
-    if (!joints.length) {
+    const joints = ikSelectedGizmoJoints(), goals = ikSelectedGoalTargets();
+    if (!joints.length && !goals.length) {
       clearIkArrows();
       return;
     }
@@ -3085,6 +3213,45 @@
           point.position.copy(origin).addScaledVector(axis, end ? spec.max : spec.min);
           point.scale.setScalar(endpointRadius);
         }
+      }
+    }
+    for (const { target, ik } of goals) {
+      try {
+        const goalUuid = ik.role_bindings[target.source_role],
+          goal = groupList().find((group) => group.uuid === goalUuid);
+        if (!goal?.mesh) continue;
+        const constantActive = !!target.constant_channels && IK_MASK.some((key) => target.constant_channels[key]);
+        let rigRootFrameWorld = identityPose();
+        if (constantActive) {
+          const frame = ikTargetRigRootFrame(ik, target);
+          if (!frame) continue;
+          rigRootFrameWorld = ikLiveWorldPose(frame);
+          if (!rigRootFrameWorld) continue;
+        }
+        const goalPose = ikLiveWorldPose(goal.mesh);
+        if (!goalPose) continue;
+        const composed = ikComputedTargetPoseWorld(goalPose, target, rigRootFrameWorld);
+        const position = new THREE.Vector3(
+          composed.position[0] * IK_PIXELS_PER_BLOCK,
+          composed.position[1] * IK_PIXELS_PER_BLOCK,
+          composed.position[2] * IK_PIXELS_PER_BLOCK,
+        );
+        if (![position.x, position.y, position.z].every(Number.isFinite)) continue;
+        const marker = ensure(`ik-target:${target.id}`, "target-marker", "target-marker", () => {
+          const material = new THREE.MeshBasicMaterial({
+            color: IK_TARGET_MARKER_COLOR, transparent: true, opacity: 0.5, depthWrite: false,
+          });
+          return ikPrepareGizmoObject(new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), material),
+            "Lattice IK target marker: " + target.id);
+        });
+        const distanceToMarker = cameraPosition ? cameraPosition.distanceTo(position) : 0,
+          worldPerPixel = cameraInfo ? ikGizmoWorldPerPixel(cameraInfo, distanceToMarker, viewportHeight) : 0,
+          radius = worldPerPixel > 0 ? worldPerPixel * IK_TARGET_MARKER_PIXELS
+            : (cameraInfo ? 1e-4 : IK_TARGET_MARKER_FALLBACK_RADIUS);
+        marker.position.copy(position);
+        marker.scale.setScalar(radius);
+      } catch (_) {
+        // Markers are a live aid; missing or unreadable scene transforms never break the UI loop.
       }
     }
     for (const [key, entry] of [...ikArrowObjects]) {
@@ -3293,6 +3460,8 @@
         changed(fn) {
           fn();
           this.revision++;
+          ikTargetMarkersSuppressed = false;
+          updateIkArrows();
           if (preview?.project === project && preview.libIk && draft) {
             clearTimeout(liveTimer);
             liveTimer = setTimeout(() => {
@@ -3593,27 +3762,28 @@
             typeof value === "boolean" ? [input, labelNode] : [labelNode, input],
           );
         };
-        const vectorField = (label, values, fn, step = 1, title) => h(CoordinateToolbarComponent, {
-          props: {label, value: values, step, title, transaction: coordinateEdit, panel: configPanel},
+        const vectorField = (label, values, fn, step = 1, title, disabledAxes) => h(CoordinateToolbarComponent, {
+          props: {label, value: values, step, title, transaction: coordinateEdit, panel: configPanel, disabledAxes},
           on: {input: change(fn)},
         });
-        const rotationField = (label, q, fn, title) =>
+        const rotationField = (label, q, fn, title, disabledAxes) =>
           vectorField(
             label,
             degreesFromQuaternion(q),
             (degrees) => fn(quaternionFromDegrees(degrees)),
             1,
             title,
+            disabledAxes,
           );
         // Checkbox whose mutation runs through act() so capture failures surface as status.
-        const actionField = (label, value, fn, title) => {
+        const actionField = (label, value, fn, title, ariaLabel = label) => {
           const id = "kasuga-ik-field-" + ++ikInputSerial;
           const labelNode = h("label", {
             class: "kasuga-label",
             attrs: { for: id, ...(title ? { title } : {}) },
           }, label);
           const input = h("input", {
-            attrs: { id, name: id, type: "checkbox" },
+            attrs: { id, name: id, type: "checkbox", "aria-label": ariaLabel },
             domProps: { checked: !!value },
             on: {
               input: (event) =>
@@ -3746,6 +3916,9 @@
             ikSetTargetConstantChannel(t, channel, value, captureConstantPose);
           };
           const constantChannels = IK_MASK.filter((k) => t.constant_channels?.[k]);
+          const constantEditable = ikConstantPoseEditable(t.constant_channels);
+          const positionDisabled = constantEditable.position.map((enabled) => !enabled);
+          const orientationDisabled = [0, 1, 2].map(() => !constantEditable.orientation);
           const target = roleBranch(
             key,
             "目标 " + t.id + " · " + IK_MASK.filter((k) => t.mask[k]).join(" / ") +
@@ -3787,14 +3960,16 @@
                 },
                 "°（XYZ）",
               ),
-              actionField("X 读常量", t.constant_channels?.px, toggleConstant("px"),
-                "开启后 X 使用 constant_pose，不再跟随目标 Group。"),
-              actionField("Y 读常量", t.constant_channels?.py, toggleConstant("py"),
-                "开启后 Y 使用 constant_pose，不再跟随目标 Group。"),
-              actionField("Z 读常量", t.constant_channels?.pz, toggleConstant("pz"),
-                "开启后 Z 使用 constant_pose，不再跟随目标 Group。"),
-              actionField("朝向读常量", t.constant_channels?.rx, toggleConstant("rx"),
-                "整组旋转读常量：rx/ry/rz 一起切换，不能逐轴混合。"),
+              h("div", { class: "kasuga-row kasuga-constant-toggles" }, [
+                actionField("X 读常量", t.constant_channels?.px, toggleConstant("px"),
+                  "开启后 X 使用 constant_pose，不再跟随目标 Group。", "X 轴读常量"),
+                actionField("Y 读常量", t.constant_channels?.py, toggleConstant("py"),
+                  "开启后 Y 使用 constant_pose，不再跟随目标 Group。", "Y 轴读常量"),
+                actionField("Z 读常量", t.constant_channels?.pz, toggleConstant("pz"),
+                  "开启后 Z 使用 constant_pose，不再跟随目标 Group。", "Z 轴读常量"),
+                actionField("朝向读常量", t.constant_channels?.rx, toggleConstant("rx"),
+                  "整组旋转读常量：rx/ry/rz 一起切换，不能逐轴混合。", "朝向读常量"),
+              ]),
               ...(constantActive ? [
                 vectorField(
                   "constant_pose 位置",
@@ -3803,7 +3978,8 @@
                     t.constant_pose.position = value;
                   },
                   1,
-                  "px（16 px = 1 方块），在 rig-root 帧内",
+                  "px（16 px = 1 方块），在 rig-root 帧内；仅已勾选的轴可编辑",
+                  positionDisabled,
                 ),
                 rotationField(
                   "constant_pose 旋转",
@@ -3811,7 +3987,8 @@
                   (value) => {
                     t.constant_pose.orientation = value;
                   },
-                  "°（XYZ）",
+                  "°（XYZ）；朝向读常量开启时整组可编辑",
+                  orientationDisabled,
                 ),
                 buttonNode(
                   "从目标当前姿态取常量",
@@ -4452,6 +4629,7 @@
     return row;
   }
   function refreshConfig(force = false) {
+    ikTargetMarkersSuppressed = false;
     if (!configPanel || !Project) { clearIkArrows(); return; }
     const bones = selectedBones(),
       key =
@@ -5272,6 +5450,11 @@
       #panel_kasuga_components {padding:8px;overflow:auto;min-width:230px}
       #panel_kasuga_components .kasuga-row {display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
       #panel_kasuga_components .kasuga-row input {width:29%;min-width:0;flex:1}
+      #panel_kasuga_components .kasuga-constant-toggles {flex-wrap:nowrap;gap:4px;align-items:stretch}
+      #panel_kasuga_components .kasuga-constant-toggles .kasuga-field {flex:1 1 0;min-width:0;margin:0;padding:4px 3px;border:1px solid var(--color-border);border-radius:3px;display:flex;align-items:center;gap:3px;white-space:nowrap}
+      #panel_kasuga_components .kasuga-constant-toggles input {width:auto;flex:none;margin:0}
+      #panel_kasuga_components .kasuga-constant-toggles .kasuga-label {margin:0;font-size:11px;overflow:hidden;text-overflow:ellipsis}
+      #panel_kasuga_components .kasuga-ik-coordinate-disabled {opacity:.4;pointer-events:none}
       #panel_kasuga_components .kasuga-lib-ik-preview {display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:12px}
       #panel_kasuga_components .kasuga-lib-ik-preview label {margin:0;cursor:pointer}
       #panel_kasuga_components .kasuga-lib-ik-preview input {margin:0;flex:none}
@@ -5380,6 +5563,7 @@
     configDisposers.push(() => window.removeEventListener("blur", blur));
     listen(Blockbench, "update_selection", () => {
       if (!Project || drag) return;
+      ikTargetMarkersSuppressed = false;
       if (picking) {
         const candidate = selectedBones().find(
           (g) => !picking.bones.includes(g.uuid),
@@ -5723,6 +5907,7 @@
     if (!preview) return;
     const old = preview;
     preview = null;
+    ikTargetMarkersSuppressed = true;
     syncLibIkPreviewRow();
     old.restore();
     old.restoreHierarchy();
@@ -5741,6 +5926,7 @@
       stopPreview();
       return;
     }
+    ikTargetMarkersSuppressed = false;
     const data = validate(capture()),
       project = Project,
       groups = new Map(groupList().map((g) => [g.uuid, g]));
@@ -5972,17 +6158,7 @@
         // Keep single-axis zero-seed extraction unchanged; spherical seeds retain their Euler branch.
         const reference = effective.links.some(j => ikRotationDofCount(j) > 1) ? runtime.lastValid ?? undefined : undefined;
         const seeds = runtime.extractSeed(inputs, reference);
-        const goal = worldPose(goalObject), offsetQ = new THREE.Quaternion().fromArray(target.source_offset.orientation),
-          offsetP = new THREE.Vector3().fromArray(target.source_offset.position).multiplyScalar(goal.scale / IK_PIXELS_PER_BLOCK).applyQuaternion(new THREE.Quaternion().fromArray(goal.orientation));
-        goal.position = new THREE.Vector3().fromArray(goal.position).add(offsetP).toArray();
-        goal.orientation = new THREE.Quaternion().fromArray(goal.orientation).multiply(offsetQ).toArray();
-        // Optional per-channel constants in the rig-root (skeleton root's parent) frame.
-        // Plain BONE targets keep the goal pose byte-for-byte.
-        if (target.constant_channels && IK_MASK.some(key => target.constant_channels[key])) {
-          const composed = ikComposeTargetPose(goal, target, worldPose(links[0].mesh.parent));
-          goal.position = composed.position;
-          goal.orientation = composed.orientation;
-        }
+        const goal = ikComputedTargetPoseWorld(worldPose(goalObject), target, worldPose(links[0].mesh.parent));
         const geometryError = links.some(g => ![g.mesh.scale.x, g.mesh.scale.y, g.mesh.scale.z].every(v => Number.isFinite(v) && v > 0) ||
           Math.abs(g.mesh.scale.x - g.mesh.scale.y) > 1e-4 || Math.abs(g.mesh.scale.x - g.mesh.scale.z) > 1e-4)
           ? "IK local 必须使用有限正统一 scale" : "";
