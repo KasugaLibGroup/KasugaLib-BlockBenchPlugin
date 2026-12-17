@@ -1365,8 +1365,8 @@
       identifier(t.id, `${path}.id`);
       if (targets.has(t.id)) throw Error(`${path}.id: duplicate target`);
       targets.set(t.id, t);
-      if (t.constant_channels !== undefined && (t.source_kind !== "BONE" || t.mode === "LEGACY_DIRECTION"))
-        throw Error(`${path}.constant_channels: only BONE targets without LEGACY_DIRECTION support constant channels`);
+      if (t.constant_channels !== undefined && (t.source_kind !== "BONE" || t.mode !== "POSE"))
+        throw Error(`${path}.constant_channels: only BONE targets in POSE mode (not LEGACY_DIRECTION) support constant channels`);
       if (t.mode !== "POSE" || t.source_kind !== "BONE") throw Error(`${path}: only POSE / BONE supported`);
       const goal = roleBone(t.source_role, `${path}.source_role`);
       if (goal.parent != null) throw Error(`${path}.source_role: goal must be an independent root Group`);

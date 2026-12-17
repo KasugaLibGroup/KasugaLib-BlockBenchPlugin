@@ -1367,6 +1367,8 @@ test("constant_channels validation accepts BONE targets and rejects malformed mi
     [t => { t.constant_channels = constant(); t.constant_pose = { position: [0, 0, 0], orientation: [0, 0, 0, 0] }; }, /constant_pose.orientation/],
     [t => { t.source_kind = "CONSTANT"; t.constant_channels = constant(); t.constant_pose = pose(); }, /constant_channels: only BONE/],
     [t => { t.mode = "LEGACY_DIRECTION"; t.constant_channels = constant(); t.constant_pose = pose(); }, /constant_channels: only BONE/],
+    [t => { t.mode = "OTHER"; t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); }, /constant_channels: only BONE/],
+    [t => { t.source_kind = "CONSTANT"; t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); }, /constant_channels: only BONE/],
   ];
   for (const [change, error] of changes) {
     const d = fixture().data; change(d.ik.asset.targets[0]);
