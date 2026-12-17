@@ -11,7 +11,7 @@
 | collectIkChain | 82 | 从独立 tip 向 base 收集祖先，再反转为关节顺序 |
 | createIkAsset / roleBindings | 96 / 109 | 完整六关节新 schema；role 到 Group UUID 映射 |
 | validateIk / validate | 128 / 285 | 精确 role 集合、骨骼名称、连续链、限位、单位轴和正交 reference、能力与完整 DLS 参数校验 |
-| captureIk / hydrateIk | 240 / 255 | 按 UUID 恢复角色；验证完成后才修改角色；目标必须是独立空 Group |
+| captureIk / hydrateIk | 240 / 255 | 按 UUID 恢复角色；验证完成后才修改角色；目标必须是任意层级的空 Group |
 | attachExtension / readExtension | 813 / 822 | 根字段与 unhandled_root_fields 同源备份；根优先、备份兜底 |
 | capture | 863 | 从当前 Group 导出 ik_role 与新映射，不复制新链到 legacy components |
 | hydrate | 954 | 新资产所有原生 Group 精确 UUID 匹配，失联不猜名称、不创建替代关节；保留失败状态阻止导出 |

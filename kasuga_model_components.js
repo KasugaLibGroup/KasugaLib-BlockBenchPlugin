@@ -1243,7 +1243,7 @@
             ...(context.baseBound ? {} : missing(context.baseRole)) },
           { id: "add_hinge", name: "添加 HINGE（链尾）", icon: "add_link", description: IK_HINGE_ADD, ...full },
           { id: "add_target", name: "添加目标", icon: "flag",
-            description: "新建独立空 Group 目标并把这条链的 target_id 指向它；原目标保留为未挂接目标" },
+            description: "新建空 Group 目标并把这条链的 target_id 指向它；原目标保留为未挂接目标" },
           "_",
           { id: "delete", name: "删除链", icon: "delete" },
         ];
@@ -1292,7 +1292,7 @@
       { id: "chain", name: "添加 IK 链", icon: "link",
         description: "选择 base、tip 与目标，创建一条 HINGE 链" },
       { id: "target", name: "添加 IK 目标", icon: "flag",
-        description: "新建独立空 Group 目标，不挂到任何链上；之后在目标行右键把它设为某条链的目标",
+        description: "新建空 Group 目标，不挂到任何链上；之后在目标行右键把它设为某条链的目标",
         ...(context.chainId ? {} : { disabled: true, reason: "先添加一条 IK 链" }) },
       { id: "hinge", name: "添加 HINGE", icon: "add_link",
         description: IK_HINGE_ADD, ...full },
@@ -1389,9 +1389,7 @@
       if (t.constant_channels !== undefined && (t.source_kind !== "BONE" || t.mode !== "POSE"))
         throw Error(`${path}.constant_channels: only BONE targets in POSE mode (not LEGACY_DIRECTION) support constant channels`);
       if (t.mode !== "POSE" || t.source_kind !== "BONE") throw Error(`${path}: only POSE / BONE supported`);
-      const goal = roleBone(t.source_role, `${path}.source_role`);
-      if (goal.parent != null) throw Error(`${path}.source_role: goal must be an independent root Group`);
-      if (bones.some(b => b.parent === goal.id)) throw Error(`${path}.source_role: goal Group must be empty`);
+      roleBone(t.source_role, `${path}.source_role`);
       validatePose(t.source_offset, `${path}.source_offset`);
       if (t.constant_channels !== undefined) {
         objectFields(t.constant_channels, IK_MASK, `${path}.constant_channels`);
@@ -1519,8 +1517,6 @@
         }
       }
       if (!targets.has(c.target_id)) throw Error(`${path}.target_id: missing target ${c.target_id}`);
-      const goalRole = targets.get(c.target_id).source_role;
-      if (c.links.some(l => l.role === goalRole) || c.effector_role === goalRole) throw Error(`${path}.target_id: goal cannot belong to driven chain`);
       validatePose(c.effector_offset, `${path}.effector_offset`);
       const s = c.solver, sp = `${path}.solver`;
       objectFields(s, Object.keys(IK_SOLVER), sp);
@@ -1539,10 +1535,54 @@
       s.variable_scales.forEach((v, i) => finite(v, `${sp}.variable_scales[${i}]`, Number.MIN_VALUE, 1e30));
       if (!["current", "bind", "previous"].includes(s.seed_strategy)) throw Error(`${sp}.seed_strategy: current / bind / previous required`);
     }
-    // The game side only requires that every chain target exists, so targets and
-    // roles may stay unreferenced: an unattached goal is authored, not an error.
-    for (const t of a.targets)
-      if (driven.has(t.source_role)) throw Error(`${p}.targets.${t.id}.source_role: goal belongs to a driven chain`);
+    // A target dependency edge X -> Y means X's source bone lies in Y's driven
+    // subtree (Y's driven bone itself or any descendant Group). Unreferenced
+    // targets produce no edges: an unattached goal is authored, not an error.
+    const chainOrder = a.chains.map(c => c.id);
+    const chainDriven = new Map(a.chains.map(c => [c.id, new Set(
+      c.links
+        .filter(joint => ikRotationDofCount(joint) + ikTranslationDofCount(joint) > 0)
+        .map(joint => roleBone(joint.role, `${p}.chains.${c.id}.links.${joint.role}.role`).id)
+    )]));
+    const parentOf = new Map(bones.map(b => [b.id, b.parent ?? null]));
+    const dependencies = new Map(chainOrder.map(id => [id, new Set()]));
+    for (const chain of a.chains) {
+      const target = targets.get(chain.target_id);
+      if (target.source_kind !== "BONE") continue;
+      const source = roleBone(target.source_role, `${p}.targets.${target.id}.source_role`);
+      const ancestors = new Set();
+      for (let id = source.id; id != null && !ancestors.has(id); id = parentOf.get(id)) ancestors.add(id);
+      for (const other of a.chains) {
+        for (const drivenId of chainDriven.get(other.id))
+          if (ancestors.has(drivenId)) { dependencies.get(chain.id).add(other.id); break; }
+      }
+    }
+    const state = new Map(), stack = [];
+    let cycle = null;
+    const visit = (id) => {
+      state.set(id, 1); stack.push(id);
+      for (const next of chainOrder) if (dependencies.get(id).has(next)) {
+        const seen = state.get(next) ?? 0;
+        if (seen === 1) { cycle = [...stack.slice(stack.indexOf(next)), next]; return true; }
+        if (seen === 0 && visit(next)) return true;
+      }
+      stack.pop(); state.set(id, 2); return false;
+    };
+    for (const id of chainOrder) if (!(state.get(id) ?? 0) && visit(id)) break;
+    if (cycle)
+      throw Error(`ik.asset.chains.${cycle[0]}.target_id: chain dependency cycle ${cycle.join(" -> ")}`);
+    const position = new Map(chainOrder.map((id, index) => [id, index]));
+    for (const chain of a.chains)
+      for (const dep of chainOrder)
+        if (dependencies.get(chain.id).has(dep) && position.get(dep) > position.get(chain.id))
+          throw Error(`ik.asset.chains.${chain.id}.target_id: chain ${chain.id} depends on ${dep}; chain ${dep} must be declared before chain ${chain.id} (asset.chains order is topological)`);
+    // Empty Group check runs after dependency validation so a driven target
+    // subtree still reports its cycle/order violation.
+    for (const t of a.targets) {
+      const goal = roleBone(t.source_role, `${p}.targets.${t.id}.source_role`);
+      if (bones.some(b => b.parent === goal.id))
+        throw Error(`${p}.targets.${t.id}.source_role: goal Group must be empty`);
+    }
     return ik;
   }
   function ikBonesFromGroups(groups) {
@@ -2110,10 +2150,10 @@
   const locatorList = () => Locator.all;
   const sourceGroup = (node) =>
     node?.parent instanceof Group ? node.parent : null;
-  const boneOptions = (allowNone = false) =>
+  const boneOptions = (allowNone = false, accept = () => true) =>
     Object.fromEntries([
       ...(allowNone ? [["", "无"]] : []),
-      ...groupList().map((g) => [g.uuid, g.name]),
+      ...groupList().filter(accept).map((g) => [g.uuid, g.name]),
     ]);
   function capture(includeIk = true) {
     if (includeIk && Project.lattice_ik_hydration_error) throw Error(Project.lattice_ik_hydration_error);
@@ -2482,7 +2522,7 @@
         id: { label: "链 id", type: "text", value: uniqueIkName("arm", new Set(existing?.asset.chains.map(c => c.id))) },
         base: { label: "第一个关节 Group（base）", type: "select", options: boneOptions(), value: groupList()[0]?.uuid },
         tip: { label: "独立末端 Group（tip，最后一节的子组）", type: "select", options: boneOptions(), value: selected?.uuid },
-        goal: { label: "独立空目标 Group（留空创建）", type: "select", options: boneOptions(true), value: "" },
+        goal: { label: "任意层级空目标 Group（留空创建）", type: "select", options: boneOptions(true, (g) => !g.children?.length), value: "" },
       },
       onConfirm: guarded(values => {
         if (Project !== project) throw Error("项目已切换，请重新打开创建窗口");
@@ -2492,7 +2532,7 @@
         identifier(values.id, "ik.asset.chains.id");
         let goal = groupList().find(g => g.uuid === values.goal);
         if (values.goal && !goal) throw Error("ik.target.source_role: missing goal UUID");
-        if (goal && (goal.parent instanceof Group || goal.children.length)) throw Error("ik.target.source_role: 目标必须是独立空 Group");
+        if (goal && goal.children?.length) throw Error("ik.target.source_role: 目标必须是空 Group");
         const tip = groupList().find(g => g.uuid === values.tip);
         const participating = [...links.map(b => groupList().find(g => g.uuid === b.id)), tip];
         if (goal && participating.includes(goal)) throw Error("ik.target.source_role: 目标不能是链内骨骼");
