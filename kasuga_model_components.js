@@ -517,28 +517,29 @@
   }
   // Preview target pose: BONE goal pose (already source_offset-adjusted) overlaid with the
   // selected constant channels. Plain targets return the input object unchanged.
-  function ikComposeTargetPose(goal, target, rigRootFrameWorld = identityPose()) {
+  // constant_pose is authored directly in global world block coordinates (no rig-root frame).
+  function ikComposeTargetPose(goal, target) {
     const channels = target?.constant_channels;
     if (!channels || !IK_MASK.some(k => channels[k] === true)) return goal;
     const constant = target.constant_pose;
     if (!constant) throw Error(`ik.asset.targets.${target.id ?? "?"}.constant_pose: required with active constant_channels`);
-    const fixed = ikPoseMultiply(rigRootFrameWorld, {
+    const fixed = {
       position: mul(constant.position, 1 / IK_PIXELS_PER_BLOCK),
-      orientation: constant.orientation,
-    });
+      orientation: constant.orientation.slice(),
+    };
     return { ...goal,
       position: goal.position.map((v, i) => channels[IK_MASK[i]] ? fixed.position[i] : v),
       orientation: channels.rx ? fixed.orientation.slice() : goal.orientation.slice() };
   }
   // Solver/marker shared target pose (block units): goal world pose composed with source_offset,
-  // then overlaid with active constant channels in the rig-root frame.
-  function ikComputedTargetPoseWorld(goalWorldPose, target, rigRootFrameWorld = identityPose()) {
+  // then overlaid with active constant channels in global world coordinates.
+  function ikComputedTargetPoseWorld(goalWorldPose, target) {
     const offset = target?.source_offset ?? identityPose();
     const goal = ikPoseMultiply(goalWorldPose, {
       position: mul(offset.position, 1 / IK_PIXELS_PER_BLOCK),
       orientation: offset.orientation.slice(),
     });
-    return ikComposeTargetPose(goal, target, rigRootFrameWorld);
+    return ikComposeTargetPose(goal, target);
   }
   // Per-axis editing flags for constant_pose: a position axis is editable only when its
   // constant channel is on, and rotation only when the whole-unit orientation channel is on.
@@ -549,19 +550,17 @@
       orientation: on("rx") && on("ry") && on("rz"),
     };
   }
-  // Authoring capture: inverse(rigRootFrameWorld) * (goalWorldPose * sourceOffset), stored
-  // in asset units (px). Rig-root frame is the world transform of the IK skeleton root's parent.
-  function ikConstantPoseFromGoal(rigRootFrameWorld, goalWorldPose, sourceOffset = identityPose()) {
+  // Authoring capture: goalWorldPose * sourceOffset directly in world space, stored as
+  // absolute global position in px (16 px = 1 block) and world quaternion.
+  function ikConstantPoseFromGoal(goalWorldPose, sourceOffset = identityPose()) {
     const targetWorld = ikPoseMultiply(goalWorldPose, {
       position: mul(sourceOffset.position, 1 / IK_PIXELS_PER_BLOCK),
-      orientation: sourceOffset.orientation,
+      orientation: sourceOffset.orientation.slice(),
     });
-    const invRoot = ikQuatInverse(rigRootFrameWorld.orientation, [0, 0, 0, 1]),
-      local = ikQuatRotate(invRoot, sub(targetWorld.position, rigRootFrameWorld.position), [0, 0, 0])
-        .map(v => v / (rigRootFrameWorld.scale ?? 1) * IK_PIXELS_PER_BLOCK),
-      q = ikQuatMultiply(invRoot, targetWorld.orientation, [0, 0, 0, 1]),
-      n = Math.hypot(...q);
-    return { position: local, orientation: q.map(v => v / n) };
+    return {
+      position: mul(targetWorld.position, IK_PIXELS_PER_BLOCK),
+      orientation: targetWorld.orientation.slice(),
+    };
   }
   // Panel toggle: rotation is whole-unit (rx/ry/rz together); off-all removes both fields.
   function ikSetTargetConstantChannel(target, channel, on, capture) {
@@ -3026,13 +3025,6 @@
     return (ik.asset.targets || []).filter((target) => selectedIds.has(target.id))
       .map((target) => ({ target, ik }));
   }
-  function ikTargetRigRootFrame(ik, target) {
-    const chain = (ik.asset.chains || []).find((entry) => entry.target_id === target.id) ?? ik.asset.chains?.[0],
-      rootUuid = chain ? ik.role_bindings?.[chain.root] : undefined,
-      root = groupList().find((group) => group.uuid === rootUuid),
-      frame = root?.mesh?.parent ?? (typeof Project !== "undefined" ? Project.model_3d : null);
-    return frame?.getWorldPosition && frame?.getWorldQuaternion ? frame : null;
-  }
   function ikPrepareGizmoObject(object, name) {
     object.name = name;
     object.no_export = true;
@@ -3220,17 +3212,9 @@
         const goalUuid = ik.role_bindings[target.source_role],
           goal = groupList().find((group) => group.uuid === goalUuid);
         if (!goal?.mesh) continue;
-        const constantActive = !!target.constant_channels && IK_MASK.some((key) => target.constant_channels[key]);
-        let rigRootFrameWorld = identityPose();
-        if (constantActive) {
-          const frame = ikTargetRigRootFrame(ik, target);
-          if (!frame) continue;
-          rigRootFrameWorld = ikLiveWorldPose(frame);
-          if (!rigRootFrameWorld) continue;
-        }
         const goalPose = ikLiveWorldPose(goal.mesh);
         if (!goalPose) continue;
-        const composed = ikComputedTargetPoseWorld(goalPose, target, rigRootFrameWorld);
+        const composed = ikComputedTargetPoseWorld(goalPose, target);
         const position = new THREE.Vector3(
           composed.position[0] * IK_PIXELS_PER_BLOCK,
           composed.position[1] * IK_PIXELS_PER_BLOCK,
@@ -3887,29 +3871,22 @@
             h("fieldset", [h("legend", label), ...roleFields(role), ...fields]),
           ]);
         const targetRow = (key, t) => {
-          // Capture the goal's current scene pose in the IK skeleton root's parent frame.
+          // Capture the goal's current world scene pose plus source_offset in global coordinates.
           // The scene object owns the live transform, including nested parent groups.
           const captureConstantPose = () => {
             const goalUuid = draft.role_bindings?.[t.source_role],
               goal = groupList().find((g) => g.uuid === goalUuid);
             if (!goal) throw Error(`ik.asset.targets.${t.id}.constant_pose: goal Group 未绑定，无法取常量姿态`);
-            const chain = a.chains.find((entry) => entry.target_id === t.id) ?? a.chains[0],
-              rootUuid = chain ? draft.role_bindings?.[chain.root] : undefined,
-              root = groupList().find((g) => g.uuid === rootUuid);
-            if (!root) throw Error(`ik.asset.targets.${t.id}.constant_pose: IK 链根 Group 未绑定，无法确定 rig-root 帧`);
-            if (typeof THREE === "undefined" || !goal.mesh || !root.mesh)
+            if (typeof THREE === "undefined" || !goal.mesh)
               throw Error(`ik.asset.targets.${t.id}.constant_pose: 无法读取场景变换`);
-            const scenePose = (obj) => {
-              obj.updateMatrixWorld?.(true);
-              return {
-                position: obj.getWorldPosition(new THREE.Vector3()).multiplyScalar(1 / IK_PIXELS_PER_BLOCK).toArray(),
-                orientation: obj.getWorldQuaternion(new THREE.Quaternion()).toArray(),
-                scale: obj.getWorldScale(new THREE.Vector3()).x,
-              };
+            const obj = goal.mesh;
+            obj.updateMatrixWorld?.(true);
+            const worldPose = {
+              position: obj.getWorldPosition(new THREE.Vector3()).multiplyScalar(1 / IK_PIXELS_PER_BLOCK).toArray(),
+              orientation: obj.getWorldQuaternion(new THREE.Quaternion()).toArray(),
+              scale: obj.getWorldScale(new THREE.Vector3()).x,
             };
-            const rootFrame = root.mesh.parent ?? Project.model_3d;
-            if (!rootFrame) throw Error(`ik.asset.targets.${t.id}.constant_pose: 缺少场景根帧`);
-            return ikConstantPoseFromGoal(scenePose(rootFrame), scenePose(goal.mesh), t.source_offset);
+            return ikConstantPoseFromGoal(worldPose, t.source_offset);
           };
           const constantActive = !!t.constant_channels && IK_MASK.some((k) => t.constant_channels[k]);
           const toggleConstant = (channel) => (value) => {
@@ -3978,7 +3955,7 @@
                     t.constant_pose.position = value;
                   },
                   1,
-                  "px（16 px = 1 方块），在 rig-root 帧内；仅已勾选的轴可编辑",
+                  "px（16 px = 1 方块），全局 / 世界坐标；仅已勾选的轴可编辑",
                   positionDisabled,
                 ),
                 rotationField(
@@ -6158,7 +6135,7 @@
         // Keep single-axis zero-seed extraction unchanged; spherical seeds retain their Euler branch.
         const reference = effective.links.some(j => ikRotationDofCount(j) > 1) ? runtime.lastValid ?? undefined : undefined;
         const seeds = runtime.extractSeed(inputs, reference);
-        const goal = ikComputedTargetPoseWorld(worldPose(goalObject), target, worldPose(links[0].mesh.parent));
+        const goal = ikComputedTargetPoseWorld(worldPose(goalObject), target);
         const geometryError = links.some(g => ![g.mesh.scale.x, g.mesh.scale.y, g.mesh.scale.z].every(v => Number.isFinite(v) && v > 0) ||
           Math.abs(g.mesh.scale.x - g.mesh.scale.y) > 1e-4 || Math.abs(g.mesh.scale.x - g.mesh.scale.z) > 1e-4)
           ? "IK local 必须使用有限正统一 scale" : "";
