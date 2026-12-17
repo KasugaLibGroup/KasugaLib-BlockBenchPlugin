@@ -19,7 +19,7 @@ step is required.
 
 ### 快速上手
 
-1. **IK**：切到 IK 配置页签，从“添加”菜单创建 lib IK 链（选择 base、tip 与目标；目标留空会新建独立空 Group），再编辑各关节与 DLS 参数并点“校验并应用 lib IK”。旧版 `components.ik` 的界面编辑已移除，不再提供新建或拖动旧目标。
+1. **IK**：切到 IK 配置页签，从“添加”菜单创建 lib IK 链（选择 base、tip 与目标；目标可为任意层级的空 Group，留空会新建空 Group），再编辑各关节与 DLS 参数并点“校验并应用 lib IK”。旧版 `components.ik` 的界面编辑已移除，不再提供新建或拖动旧目标。
 2. **物理**：选择骨骼，切到物理配置，点“一键启用物理”。常用的碰撞体、尺寸、质量和角阻尼直接显示；改好参数点“应用并预览”，一次完成应用与预览。
 3. **菱形机构**：旧版菱形闭环编辑已移除；已有工程中的闭环数据仍会参与预览与导出。新模型请使用 lib IK。
 4. **精调与批量**：枢轴、层级、关节、碰撞过滤在物理页签的“高级设置”中。单根骨骼直接改值；Ctrl/⌘ 或 Shift 多选时，修改自动勾选对应字段，其余值保持各自设置。点“应用修改”也可只保存参数；“放弃修改”清除尚未应用的输入。
@@ -53,11 +53,11 @@ npm run record-demo
 
 ## JSON 兼容
 
-新 lib IK 的最小配置已加入现有 IK 侧栏：从“添加”工具栏点击“添加 IK 链”，选择六个连续关节的 base 与独立 tip，目标留空时创建独立空 Group；分别设置各行 role、HINGE 轴、正交 reference_direction、轴框架、角度限位、TCP offset、六维 mask、两项权重与完整 DLS 参数，点击“校验并应用 lib IK”后保存/导出 bbmodel。
+新 lib IK 的最小配置已加入现有 IK 侧栏：从“添加”工具栏点击“添加 IK 链”，选择六个连续关节的 base 与独立 tip，目标可为任意层级的空 Group，目标留空时创建空 Group；分别设置各行 role、HINGE 轴、正交 reference_direction、轴框架、角度限位、TCP offset、六维 mask、两项权重与完整 DLS 参数，点击“校验并应用 lib IK”后保存/导出 bbmodel。
 
 可打开 [六关节示例](examples/ik-six-hinge.bbmodel) 检查格式；示例包含旋转父级和非零 TCP，未验证其目标可达性。目标直接使用原生 Group 移动/旋转工具，静态编辑姿态定义 BIND 零位；不提供动画姿态重新标定零位或六维 DLS 视窗预览。
 
-Group 的已注册对象属性 lattice_bone 保存 ik_role，资产保存在 Project.lattice_metadata.ik.asset；导出生成 lattice.ik 的 asset 与 role_bindings（role → Group UUID），不写进旧 components.ik。打开时 UUID 必须精确匹配，失联须在侧栏显式重绑；role/骨骼名重复、链不连续、限位反转、轴未归一化或不正交均阻止导出。A 阶段仅允许六个 HINGE / BIND、lattice:dls、KEEP_LAST_VALID / COMPOSE，暂拒同模型混用 legacy IK。
+Group 的已注册对象属性 lattice_bone 保存 ik_role，资产保存在 Project.lattice_metadata.ik.asset；导出生成 lattice.ik 的 asset 与 role_bindings（role → Group UUID），不写进旧 components.ik。打开时 UUID 必须精确匹配，失联须在侧栏显式重绑；role/骨骼名重复、链不连续、限位反转、轴未归一化或不正交均阻止导出。目标必须是任意层级的空 Group（无子骨或子对象）。链的 target 来源骨若落在另一条链的驱动骨子树内，则形成链依赖：依赖图不得成环，且 asset.chains 数组顺序必须是拓扑序（被依赖的链排在前面）。A 阶段仅允许六个 HINGE / BIND、lattice:dls、KEEP_LAST_VALID / COMPOSE，暂拒同模型混用 legacy IK。
 
 bbmodel 同时保存 unhandled_root_fields.lattice 同源备份，打开时优先读取根字段、缺根时使用备份；卸载插件后的普通保存可保留这份备份，但不保证无插件编辑后的关联仍有效。游戏运行需要 Lattice 的新 IK reader/runtime 接线，本插件的纯逻辑测试不能代替游戏验收。
 

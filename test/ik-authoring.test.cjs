@@ -42,6 +42,65 @@ function fixture() {
     pivot: g.origin.slice(), rotation: g.rotation.slice(), components: {} }));
   return { groups, asset, ik, data: { version: 1, bones, emitters: [], lights: [], bindings: [], ik } };
 }
+function ikGroups(defs) {
+  const groups = defs.map((def, i) => ({
+    uuid: def.uuid || `80000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
+    name: def.name, origin: def.origin || [0, i * 8, 0], rotation: [0, 0, 0],
+    export: true, children: [], lattice_bone: def.role ? { ik_role: def.role } : {}, lattice_components: {},
+  }));
+  const byName = new Map(defs.map((def, i) => [def.name, groups[i]]));
+  defs.forEach((def, i) => {
+    if (!def.parent) return;
+    const parent = byName.get(def.parent);
+    if (!parent) throw Error("missing test parent " + def.parent);
+    groups[i].parent = parent; parent.children.push(groups[i]);
+  });
+  return groups;
+}
+function multiIk(specs, groups) {
+  const assets = specs.map((spec) => {
+    const asset = core.createIkAsset([...spec.links, spec.tip, spec.goal], spec.id);
+    asset.roles = [...new Set(asset.roles)];
+    spec.mutate?.(asset.chains[0]);
+    return asset;
+  });
+  const asset = assets[0];
+  for (const next of assets.slice(1)) {
+    asset.chains.push(...next.chains);
+    asset.targets.push(...next.targets);
+    asset.roles = [...new Set([...asset.roles, ...next.roles])];
+  }
+  return core.captureIk(asset, groups);
+}
+function ikData(ik, groups) {
+  return { version: 1, bones: groups.map(g => ({ ...g.lattice_bone, id: g.uuid, name: g.name,
+    parent: g.parent?.uuid ?? null, pivot: g.origin.slice(), rotation: g.rotation.slice(), components: {} })),
+    emitters: [], lights: [], bindings: [], ik: copy(ik) };
+}
+function overheadScenario() {
+  const groups = ikGroups([
+    { name: "arm1_j", role: "arm1_j" },
+    { name: "slide", role: "slide", parent: "arm1_j" },
+    { name: "arm_tip", role: "arm_tip", parent: "slide" },
+    { name: "cantilever", role: "cantilever", parent: "slide" },
+    { name: "goal1", role: "goal1" },
+    { name: "outer_w", role: "outer_w" },
+    { name: "attach_tip", role: "attach_tip", parent: "outer_w" },
+    { name: "goal2", role: "goal2", parent: "outer_w" },
+    { name: "internal_j", role: "internal_j" },
+    { name: "internal_tip", role: "internal_tip", parent: "internal_j" },
+  ]);
+  const specs = [
+    { id: "arm1", links: ["arm1_j", "slide"], tip: "arm_tip", goal: "goal1",
+      mutate: chain => {
+        chain.links[1] = { role: "slide", type: "PRISMATIC", reference: "BIND",
+          frame_orientation: [0, 0, 0, 1], axis: [1, 0, 0], min: -10, max: 10 };
+      } },
+    { id: "attach", links: ["outer_w"], tip: "attach_tip", goal: "cantilever" },
+    { id: "internal", links: ["internal_j"], tip: "internal_tip", goal: "goal2" },
+  ];
+  return { groups, specs };
+}
 function host(groups, metadata = {}) {
   const BarItems={},Toolbars={};
   class NumSlider {
@@ -240,12 +299,149 @@ test("lib IK validation names chain fields and rejects unsupported or malformed 
     [d => d.ik.asset.chains[0].effector_offset.orientation = [0, 0, 0, 0], /effector_offset.orientation/],
     [d => d.ik.asset.targets[0].mask.rx = 1, /mask.rx.*boolean/],
     [d => d.ik.asset.targets[0].weights.orientation = -1, /weights.orientation/],
-    [d => d.bones[7].parent = d.bones[2].id, /source_role.*independent/],
+    [d => d.bones[7].parent = d.bones[2].id, /chain dependency cycle arm -> arm/],
     [d => d.ik.asset.targets[0].source_kind = "EXTERNAL", /only POSE \/ BONE/],
     [d => d.bones[6].components.ik = {}, /cannot mix legacy/],
     [d => d.ik.asset.unrecognized = {}, /unrecognized.*unsupported/],
   ];
   for (const [change, error] of changes) { const d = fixture().data; change(d); assert.throws(() => core.validate(d), error); }
+});
+
+test("IK goals may be empty Groups at any hierarchy depth", () => {
+  const f = fixture();
+  const outer = { uuid: "90000000-0000-4000-8000-000000000001", name: "outer_mount", parent: null,
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [], lattice_bone: {}, lattice_components: {} };
+  const mount = { uuid: "90000000-0000-4000-8000-000000000002", name: "mount", parent: outer,
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [f.groups[7]], lattice_bone: {}, lattice_components: {} };
+  outer.children.push(mount); f.groups[7].parent = mount; f.groups.push(outer, mount);
+  const ik = core.captureIk(f.asset, f.groups), data = ikData(ik, f.groups);
+  assert.equal(ik.role_bindings.goal, f.groups[7].uuid);
+  assert.deepEqual(core.validate(data), data);
+});
+
+test("overhead-line chain dependencies accept topological order and reject wrong order", () => {
+  const { groups, specs } = overheadScenario();
+  const ik = multiIk(specs, groups), data = ikData(ik, groups);
+  assert.deepEqual(ik.asset.chains.map(chain => chain.id), ["arm1", "attach", "internal"]);
+  assert.deepEqual(core.validate(data), data);
+  assert.throws(() => multiIk([specs[0], specs[2], specs[1]], groups),
+    /chain internal depends on attach; chain attach must be declared before chain internal/);
+  assert.throws(() => multiIk([specs[1], specs[0], specs[2]], groups),
+    /chain attach depends on arm1; chain arm1 must be declared before chain attach/);
+});
+
+test("IK target dependency cycles report the full chain path", () => {
+  const direct = ikGroups([
+    { name: "self_j", role: "self_j" },
+    { name: "self_tip", role: "self_tip", parent: "self_j" },
+  ]);
+  assert.throws(() => multiIk([{ id: "self", links: ["self_j"], tip: "self_tip", goal: "self_j" }], direct),
+    /chain dependency cycle self -> self/);
+  const subgroup = ikGroups([
+    { name: "sub_j", role: "sub_j" },
+    { name: "sub_tip", role: "sub_tip", parent: "sub_j" },
+    { name: "sub_goal", role: "sub_goal", parent: "sub_j" },
+  ]);
+  assert.throws(() => multiIk([{ id: "sub", links: ["sub_j"], tip: "sub_tip", goal: "sub_goal" }], subgroup),
+    /chain dependency cycle sub -> sub/);
+  const mutual = ikGroups([
+    { name: "a_j", role: "a_j" }, { name: "a_tip", role: "a_tip", parent: "a_j" },
+    { name: "b_j", role: "b_j" }, { name: "b_tip", role: "b_tip", parent: "b_j" },
+  ]);
+  assert.throws(() => multiIk([
+    { id: "a", links: ["a_j"], tip: "a_tip", goal: "b_j" },
+    { id: "b", links: ["b_j"], tip: "b_tip", goal: "a_j" },
+  ], mutual), /chain dependency cycle a -> b -> a/);
+  const triple = ikGroups([
+    { name: "t_a_j", role: "t_a_j" }, { name: "t_a_tip", role: "t_a_tip", parent: "t_a_j" },
+    { name: "t_b_j", role: "t_b_j" }, { name: "t_b_tip", role: "t_b_tip", parent: "t_b_j" },
+    { name: "t_c_j", role: "t_c_j" }, { name: "t_c_tip", role: "t_c_tip", parent: "t_c_j" },
+  ]);
+  assert.throws(() => multiIk([
+    { id: "a", links: ["t_a_j"], tip: "t_a_tip", goal: "t_b_j" },
+    { id: "b", links: ["t_b_j"], tip: "t_b_tip", goal: "t_c_j" },
+    { id: "c", links: ["t_c_j"], tip: "t_c_tip", goal: "t_a_j" },
+  ], triple), /chain dependency cycle a -> b -> c -> a/);
+});
+
+test("IK targets with child Groups or cubes remain rejected", () => {
+  const f = fixture();
+  const child = { uuid: "90000000-0000-4000-8000-000000000003", name: "goal_child", parent: f.groups[7],
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [], lattice_bone: {}, lattice_components: {} };
+  f.groups[7].children.push(child); f.groups.push(child);
+  assert.throws(() => core.captureIk(f.asset, f.groups), /goal Group must be empty/);
+  assert.throws(() => core.validate(ikData(f.ik, f.groups)), /goal Group must be empty/);
+  const cube = fixture();
+  cube.groups[7].children.push({ type: "cube" });
+  assert.throws(() => core.captureIk(cube.asset, cube.groups), /goal Group must be empty/);
+});
+
+test("unreferenced targets and zero-DOF or FIXED links do not create dependencies", () => {
+  const f = fixture();
+  const extra = { uuid: "90000000-0000-4000-8000-000000000004", name: "spare_goal", parent: f.groups[2],
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [], lattice_bone: {}, lattice_components: {} };
+  f.groups[2].children.push(extra);
+  const next = core.appendIkTarget(f.ik, { id: extra.uuid, name: "spare_goal" });
+  extra.lattice_bone.ik_role = next.asset.targets.at(-1).source_role;
+  const groups = [...f.groups, extra], captured = core.captureIk(next.asset, groups),
+    data = ikData(captured, groups);
+  assert.equal(captured.asset.targets.length, 2);
+  assert.deepEqual(core.validate(data), data);
+
+  const fixedGroups = ikGroups([
+    { name: "fixed_j", role: "fixed_j" },
+    { name: "locked_j", role: "locked_j", parent: "fixed_j" },
+    { name: "hinge_j", role: "hinge_j", parent: "locked_j" },
+    { name: "f_tip", role: "f_tip", parent: "hinge_j" },
+    { name: "f_goal", role: "f_goal" },
+    { name: "fixed_marker", role: "fixed_marker", parent: "locked_j" },
+    { name: "other_j", role: "other_j" },
+    { name: "other_tip", role: "other_tip", parent: "other_j" },
+  ]);
+  const lockedDof = {
+    rotation: { x: { state: "LOCKED" }, y: { state: "LOCKED" }, z: { state: "LOCKED" } },
+  };
+  const fixedSpecs = [
+    { id: "other", links: ["other_j"], tip: "other_tip", goal: "fixed_marker" },
+    { id: "fixed_chain", links: ["fixed_j", "locked_j", "hinge_j"], tip: "f_tip", goal: "f_goal",
+      mutate: chain => {
+        chain.links[0] = { role: "fixed_j", type: "FIXED", reference: "BIND", frame_orientation: [0, 0, 0, 1] };
+        chain.links[1] = { role: "locked_j", type: "HINGE", reference: "BIND", frame_orientation: [0, 0, 0, 1],
+          axis: [0, 0, 1], reference_direction: [1, 0, 0], dof: lockedDof };
+        chain.solver.variable_scales = [1];
+      } },
+  ];
+  const fixedIk = multiIk(fixedSpecs, fixedGroups), fixedData = ikData(fixedIk, fixedGroups);
+  assert.deepEqual(fixedIk.asset.chains.map(chain => chain.id), ["other", "fixed_chain"]);
+  assert.deepEqual(core.validate(fixedData), fixedData);
+});
+
+test("createLibIk accepts nested empty goals and rejects non-empty goals", () => {
+  const f = fixture(), goal = f.groups[7];
+  const outer = { uuid: "90000000-0000-4000-8000-000000000005", name: "outer_mount", parent: null,
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [], lattice_bone: {}, lattice_components: {} };
+  const mount = { uuid: "90000000-0000-4000-8000-000000000006", name: "mount", parent: outer,
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [goal], lattice_bone: {}, lattice_components: {} };
+  outer.children.push(mount); goal.parent = mount; f.groups.push(outer, mount);
+  const h = host(f.groups);
+  h.groups.forEach(g => { g.lattice_bone = {}; });
+  h.api.createLibIk();
+  const options = h.dialogs.at(-1).form.goal.options;
+  assert.equal(options[goal.uuid], goal.name);
+  assert.equal(options[outer.uuid], undefined);
+  assert.equal(options[mount.uuid], undefined);
+  h.dialogs.at(-1).onConfirm({ id: "nested", base: h.groups[0].uuid, tip: h.groups[6].uuid, goal: goal.uuid });
+  assert.deepEqual(h.errors, []);
+  const captured = h.api.capture().ik;
+  assert.equal(captured.role_bindings[captured.asset.targets[0].source_role], goal.uuid);
+
+  const bad = fixture();
+  bad.groups[7].children.push({ type: "cube" });
+  const hb = host(bad.groups);
+  hb.groups.forEach(g => { g.lattice_bone = {}; });
+  hb.api.createLibIk();
+  hb.dialogs.at(-1).onConfirm({ id: "bad", base: hb.groups[0].uuid, tip: hb.groups[6].uuid, goal: hb.groups[7].uuid });
+  assert.match(hb.errors[0], /目标必须是空 Group/);
 });
 
 test("lib IK collects tip ancestors then reverses them and validates rotated parents", () => {
@@ -1333,4 +1529,213 @@ test("tree node clicks keep the current config mode while the outline button sti
   assert.ok(outlineButton);
   outlineButton.onclick();
   assert.deepEqual(h.modeSwitches, ["edit"]);
+});
+
+test("constant_channels validation accepts BONE targets and rejects malformed mixes", () => {
+  const constant = (overrides = {}) => ({
+    px: true, py: false, pz: true, rx: true, ry: true, rz: true, ...overrides,
+  });
+  const pose = () => ({ position: [160, 320, 0], orientation: [0, 0, 0, 1] });
+  const accepted = (mutate) => {
+    const d = fixture().data;
+    mutate(d.ik.asset.targets[0]);
+    return core.validate(d);
+  };
+  assert.equal(accepted(() => {}).ik.asset.targets[0].constant_channels, undefined);
+  assert.equal(accepted(() => {}).ik.asset.targets[0].constant_pose, undefined);
+  const added = core.appendIkTarget(fixture().ik, { id: "40000000-0000-4000-8000-000000000001", name: "spare" });
+  assert.equal(added.asset.targets[1].constant_channels, undefined);
+  assert.equal(added.asset.targets[1].constant_pose, undefined);
+  // All-false is valid without a pose; active channels require a valid pose.
+  accepted((t) => { t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); });
+  accepted((t) => { t.constant_channels = constant(); t.constant_pose = pose(); });
+  accepted((t) => { t.constant_channels = constant({ rx: false, ry: false, rz: false }); t.constant_pose = pose(); });
+  const changes = [
+    [t => { t.constant_channels = null; }, /constant_channels: object required/],
+    [t => { t.constant_channels = constant({ extra: true }); }, /constant_channels.extra: unsupported field/],
+    [t => { t.constant_channels = { px: true, py: false }; }, /constant_channels.pz: boolean required/],
+    [t => { t.constant_channels = constant({ px: 1 }); }, /constant_channels.px: boolean required/],
+    [t => { t.constant_channels = constant({ rz: false }); }, /constant_channels: rotation channels rx\/ry\/rz must be equal/],
+    [t => { t.constant_channels = constant(); }, /constant_pose: required/],
+    [t => { t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); t.constant_pose = pose(); }, /constant_pose: forbidden/],
+    [t => { t.constant_pose = pose(); }, /constant_pose: forbidden/],
+    [t => { t.constant_channels = constant(); t.constant_pose = { position: [0, 0], orientation: [0, 0, 0, 1] }; }, /constant_pose.position/],
+    [t => { t.constant_channels = constant(); t.constant_pose = { position: [0, 0, 0], orientation: [0, 0, 0, 0] }; }, /constant_pose.orientation/],
+    [t => { t.source_kind = "CONSTANT"; t.constant_channels = constant(); t.constant_pose = pose(); }, /constant_channels: only BONE/],
+    [t => { t.mode = "LEGACY_DIRECTION"; t.constant_channels = constant(); t.constant_pose = pose(); }, /constant_channels: only BONE/],
+    [t => { t.mode = "OTHER"; t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); }, /constant_channels: only BONE/],
+    [t => { t.source_kind = "CONSTANT"; t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); }, /constant_channels: only BONE/],
+  ];
+  for (const [change, error] of changes) {
+    const d = fixture().data; change(d.ik.asset.targets[0]);
+    assert.throws(() => core.validate(d), error);
+  }
+});
+
+test("constant channel toggle helper is atomic, whole-unit for rotation and clears both fields when off", () => {
+  const target = {
+    id: "goal_target",
+    mask: Object.fromEntries(["px", "py", "pz", "rx", "ry", "rz"].map(k => [k, true])),
+    weights: { position: 1, orientation: 1 },
+  };
+  let captures = 0;
+  const capture = () => { captures++; return { position: [16, 32, 48], orientation: [0, 0, 0, 1] }; };
+  core.ikSetTargetConstantChannel(target, "px", true, capture);
+  assert.equal(captures, 1);
+  assert.deepEqual(target.constant_channels, { px: true, py: false, pz: false, rx: false, ry: false, rz: false });
+  assert.deepEqual(target.constant_pose, { position: [16, 32, 48], orientation: [0, 0, 0, 1] });
+  core.ikSetTargetConstantChannel(target, "px", true, capture);
+  assert.equal(captures, 1);
+  core.ikSetTargetConstantChannel(target, "rz", true, capture);
+  assert.deepEqual(target.constant_channels, { px: true, py: false, pz: false, rx: true, ry: true, rz: true });
+  core.ikSetTargetConstantChannel(target, "px", false, capture);
+  assert.equal(target.constant_channels.px, false);
+  assert.ok(target.constant_pose);
+  core.ikSetTargetConstantChannel(target, "rx", false, capture);
+  assert.equal("constant_channels" in target, false);
+  assert.equal("constant_pose" in target, false);
+  assert.equal(captures, 1);
+  assert.ok(Object.values(target.mask).every(Boolean));
+  const bare = { id: "goal_target", mask: target.mask, weights: target.weights };
+  assert.throws(() => core.ikSetTargetConstantChannel(bare, "py", true), /constant_pose: required/);
+  assert.equal(bare.constant_channels, undefined);
+  assert.throws(() => core.ikSetTargetConstantChannel(bare, "py", true, () => { throw Error("goal missing"); }), /goal missing/);
+  assert.equal(bare.constant_channels, undefined);
+  assert.equal(bare.constant_pose, undefined);
+});
+
+test("constant target fields survive capture, hydrate, export and target id rename", () => {
+  const f = fixture(), t = f.asset.targets[0];
+  t.constant_channels = { px: true, py: false, pz: true, rx: true, ry: true, rz: true };
+  t.constant_pose = { position: [16, 32, 0], orientation: core.quaternionFromDegrees([10, 20, 30]) };
+  const ik = core.captureIk(f.asset, f.groups);
+  assert.deepEqual(copy(ik.asset.targets[0].constant_channels), t.constant_channels);
+  assert.deepEqual(copy(ik.asset.targets[0].constant_pose), t.constant_pose);
+  const h = host(f.groups, { ik }), root = new Node("section");
+  h.api.renderLibIk(root);
+  const targetSet = root.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 arm_goal"));
+  assert.ok(targetSet);
+  assert.match(targetSet.children[0].textContent, /常量 px\/pz\/rx\/ry\/rz/);
+  const label = (scope, text) => scope.querySelectorAll("label").find(n => n.textContent === text);
+  const idInput = label(targetSet, "目标 id").parentNode.querySelectorAll("input")[0];
+  idInput.value = "renamed_goal"; idInput.oninput();
+  const editCoord = (scope, text, values) => {
+    const row = scope.querySelectorAll("div").find(n => n.dataset.coordinateLabel === text);
+    assert.ok(row, text + " row");
+    const inputs = row.querySelectorAll(".nslide");
+    assert.equal(inputs.length, 3);
+    inputs.forEach((input, i) => { input.value = String(values[i]); input.oninput(); });
+  };
+  const positionRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 位置"),
+    rotationRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 旋转");
+  assert.equal(positionRow.attributes["data-disabled-axes"], "y");
+  assert.equal(rotationRow.attributes["data-disabled-axes"], "");
+  editCoord(targetSet, "constant_pose 位置", [32, 64, 16]);
+  editCoord(targetSet, "constant_pose 旋转", [0, 45, 0]);
+  const toggle = (text) => label(targetSet, text).parentNode.querySelectorAll("input")[0];
+  assert.equal(toggle("X 读常量").checked, true);
+  assert.equal(toggle("朝向读常量").checked, true);
+  const x = toggle("X 读常量"); x.checked = false; x.oninput();
+  const rotation = toggle("朝向读常量"); rotation.checked = false; rotation.oninput();
+  root.querySelector("form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(h.errors, []);
+  const captured = copy(h.api.capture().ik).asset.targets[0];
+  assert.equal(captured.id, "renamed_goal");
+  assert.equal(h.api.capture().ik.asset.chains[0].target_id, "renamed_goal");
+  assert.deepEqual(captured.constant_channels, { px: false, py: false, pz: true, rx: false, ry: false, rz: false });
+  assert.deepEqual(captured.constant_pose.position, [32, 32, 16]);
+  assert.deepEqual(captured.constant_pose.orientation, core.quaternionFromDegrees([0, 45, 0]));
+  assert.ok(Object.values(captured.mask).every(Boolean));
+  // Turning the final constant channel off deletes both fields on the live draft.
+  const next = new Node("section");
+  h.api.renderLibIk(next);
+  const nextSet = next.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 renamed_goal"));
+  const pz = label(nextSet, "Z 读常量").parentNode.querySelectorAll("input")[0];
+  assert.equal(pz.checked, true); pz.checked = false; pz.oninput();
+  next.querySelector("form").onsubmit({ preventDefault() {} });
+  const cleared = copy(h.api.capture().ik).asset.targets[0];
+  assert.equal("constant_channels" in cleared, false);
+  assert.equal("constant_pose" in cleared, false);
+  assert.ok(Object.values(cleared.mask).every(Boolean));
+  // Roundtrip through export remains exact.
+  const model = { elements: [] };
+  h.api.exportModel("bbmodel", { model });
+  assert.equal(core.validate(model.lattice), model.lattice);
+});
+
+test("constant channel toggles render in one row and gate constant_pose axes and orientation", () => {
+  const f = fixture(), t = f.asset.targets[0];
+  t.constant_channels = { px: true, py: false, pz: true, rx: false, ry: false, rz: false };
+  t.constant_pose = { position: [16, 32, 48], orientation: [0, 0, 0, 1] };
+  const ik = core.captureIk(f.asset, f.groups), h = host(f.groups, { ik }), root = new Node("section");
+  h.api.renderLibIk(root);
+  const targetSet = root.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 arm_goal"));
+  assert.ok(targetSet);
+  const row = targetSet.querySelectorAll(".kasuga-constant-toggles")[0];
+  assert.ok(row, "single toggle row");
+  assert.ok(row.className.includes("kasuga-row"));
+  const inputs = row.querySelectorAll("input");
+  assert.equal(inputs.length, 4);
+  assert.deepEqual(inputs.map(input => input.type), ["checkbox", "checkbox", "checkbox", "checkbox"]);
+  assert.deepEqual(inputs.map(input => input.attributes["aria-label"]),
+    ["X 轴读常量", "Y 轴读常量", "Z 轴读常量", "朝向读常量"]);
+  assert.deepEqual(row.querySelectorAll("label").map(label => label.textContent),
+    ["X 读常量", "Y 读常量", "Z 读常量", "朝向读常量"]);
+  assert.equal(inputs[0].checked, true);
+  assert.equal(inputs[1].checked, false);
+  assert.equal(inputs[2].checked, true);
+  assert.equal(inputs[3].checked, false);
+  const positionRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 位置"),
+    rotationRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 旋转");
+  assert.equal(positionRow.attributes["data-disabled-axes"], "y");
+  assert.equal(rotationRow.attributes["data-disabled-axes"], "xyz");
+  assert.equal(positionRow.querySelectorAll(".kasuga-ik-coordinate-disabled").length, 1);
+  assert.equal(rotationRow.querySelectorAll(".kasuga-ik-coordinate-disabled").length, 3);
+});
+
+test("target mask checkboxes render as two rows of three and still write t.mask", () => {
+  const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
+  assert.equal(h.api.renderLibIk(root), true);
+  const targetSet = root.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 arm_goal"));
+  assert.ok(targetSet);
+  const rows = targetSet.querySelectorAll(".kasuga-mask-toggles");
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map(row => row.querySelectorAll("label").map(label => label.textContent)),
+    [["mask.px", "mask.py", "mask.pz"], ["mask.rx", "mask.ry", "mask.rz"]]);
+  for (const row of rows) {
+    assert.ok(row.className.includes("kasuga-row"));
+    assert.equal(row.querySelectorAll(".kasuga-field").length, 3);
+    assert.deepEqual(row.querySelectorAll("input").map(input => input.attributes.type),
+      ["checkbox", "checkbox", "checkbox"]);
+  }
+  const inputs = rows.flatMap(row => row.querySelectorAll("input"));
+  assert.equal(inputs.length, 6);
+  assert.ok(inputs.every(input => input.checked === true));
+  const ry = rows[1].querySelectorAll("label").find(n => n.textContent === "mask.ry")
+    .parentNode.querySelectorAll("input")[0];
+  ry.checked = false; ry.oninput();
+  root.querySelector("form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(h.errors, []);
+  const mask = copy(h.api.capture().ik).asset.targets[0].mask;
+  assert.deepEqual(mask, { px: true, py: true, pz: true, rx: true, ry: false, rz: true });
+});
+
+test("coordinate toolbar disabled axes ignore edits and follow setDisabledAxes", () => {
+  const h = host(fixture().groups), parent = new Node("section");
+  let values = [1, 2, 3];
+  const resource = h.api.mountCoordinateToolbar(parent, "门控坐标", () => values,
+    next => { values = copy(next); }, { panel: h.panel, disabledAxes: [false, true, false] });
+  assert.equal(resource.sliders[1].disabled, true);
+  assert.equal(resource.sliders[1].node.attributes["aria-disabled"], "true");
+  assert.equal(resource.sliders[0].disabled, false);
+  resource.sliders[1].change(n => n + 5);
+  assert.deepEqual(values, [1, 2, 3]);
+  resource.setDisabledAxes([true, false, false]);
+  assert.equal(resource.sliders[0].disabled, true);
+  assert.equal(resource.sliders[1].disabled, false);
+  resource.sliders[0].change(n => n + 5);
+  assert.deepEqual(values, [1, 2, 3]);
+  resource.sliders[1].change(n => n + 5);
+  assert.deepEqual(values, [1, 7, 3]);
+  resource.dispose();
 });

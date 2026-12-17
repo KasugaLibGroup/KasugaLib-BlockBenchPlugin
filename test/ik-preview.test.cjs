@@ -233,3 +233,174 @@ test('translation projection clamps each LIMITED axis inside the line search', (
   assert.notEqual(far.status, "SATISFIED");
   assert.equal(far.candidate[0], -2); assert.equal(far.candidate[1], -1);
 });
+test('constant channels resolve in the goal parent frame with translation and rotation', () => {
+  const parentFrame = { position: [10, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  const rigRoot = { position: [100, 0, 0], orientation: core.quaternionFromDegrees([0, 90, 0]), scale: 1 };
+  const goal = { position: [7, 7, 7], orientation: [0, 0, 0, 1], scale: 1 };
+  const target = {
+    id: "goal_target",
+    constant_channels: { px: true, py: false, pz: true, rx: false, ry: false, rz: false },
+    constant_pose: { position: [16, 32, 48], orientation: core.quaternionFromDegrees([0, 0, 45]) },
+  };
+  // parentFrame * constant: rotZ90([1,2,3]) = [-2,1,3]; + [10,0,0] = [8,1,3]; py keeps goal 7.
+  const composed = core.ikComposeTargetPose(goal, target, parentFrame);
+  assert.deepEqual(composed.position, [8, 7, 3]);
+  assert.deepEqual(composed.orientation, [0, 0, 0, 1]);
+  assert.equal(composed.scale, 1);
+  assert.notDeepEqual(composed.position, [1, 7, 3], "not absolute world constants");
+  assert.notDeepEqual(core.ikComposeTargetPose(goal, target, rigRoot).position, composed.position,
+    "not IK rig-root frame constants");
+  target.constant_channels.rx = target.constant_channels.ry = target.constant_channels.rz = true;
+  const oriented = core.ikComposeTargetPose(goal, target, parentFrame);
+  const expected = core.quaternionFromDegrees([0, 0, 135]);
+  oriented.orientation.forEach((v, i) => close(v, expected[i], 1e-9));
+  assert.deepEqual(goal.position, [7, 7, 7]);
+  assert.deepEqual(goal.orientation, [0, 0, 0, 1]);
+  // Unchecked position axes and orientation follow the moved/rotated goal world pose.
+  target.constant_channels = { px: true, py: false, pz: false, rx: false, ry: false, rz: false };
+  const moved = { position: [50, 60, 70], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  const followed = core.ikComposeTargetPose(moved, target, parentFrame);
+  assert.deepEqual(followed.position, [8, 60, 70]);
+  const movedQ = core.quaternionFromDegrees([0, 0, 90]);
+  followed.orientation.forEach((v, i) => close(v, movedQ[i], 1e-9));
+  // Absent or all-false channels return the input goal object unchanged.
+  assert.equal(core.ikComposeTargetPose(goal, { id: "plain" }, parentFrame), goal);
+  assert.equal(core.ikComposeTargetPose(goal, { id: "off",
+    constant_channels: { px: false, py: false, pz: false, rx: false, ry: false, rz: false } }, parentFrame), goal);
+});
+test('constant target point follows its goal parent frame when the parent translates or rotates', () => {
+  const goal = { position: [0, 0, 0], orientation: [0, 0, 0, 1], scale: 1 };
+  const target = {
+    id: "goal_target",
+    constant_channels: { px: true, py: true, pz: true, rx: true, ry: true, rz: true },
+    constant_pose: { position: [16, 32, 48], orientation: core.quaternionFromDegrees([0, 0, 45]) },
+  };
+  const parentA = { position: [0, 0, 0], orientation: [0, 0, 0, 1], scale: 1 };
+  const parentB = { position: [20, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  const a = core.ikComposeTargetPose(goal, target, parentA),
+    b = core.ikComposeTargetPose(goal, target, parentB);
+  assert.deepEqual(a.position, [1, 2, 3]);
+  b.position.forEach((v, i) => close(v, [18, 1, 3][i], 1e-9));
+  const expectedB = core.quaternionFromDegrees([0, 0, 135]);
+  b.orientation.forEach((v, i) => close(v, expectedB[i], 1e-9));
+  // Shared computed pose moves identically with a new parent world pose.
+  const viaComputed = core.ikComputedTargetPoseWorld(goal, target, parentB);
+  viaComputed.position.forEach((v, i) => close(v, b.position[i], 1e-9));
+  viaComputed.orientation.forEach((v, i) => close(v, b.orientation[i], 1e-9));
+});
+test('constant pose capture uses the goal parent frame and switching channels never jumps', () => {
+  const parentFrame = { position: [10, 20, 30], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  const goal = { position: [14, 25, 36], orientation: core.quaternionFromDegrees([0, 0, 120]), scale: 1 };
+  const offset = { position: [16, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 30]) };
+  const follow = core.ikComputedTargetPoseWorld(goal, { id: "goal_target", source_offset: offset });
+  const captured = core.ikConstantPoseFromGoal(parentFrame, goal, offset);
+  const target = {
+    id: "goal_target",
+    source_offset: offset,
+    constant_channels: { px: true, py: true, pz: true, rx: true, ry: true, rz: true },
+    constant_pose: captured,
+  };
+  const composed = core.ikComputedTargetPoseWorld(goal, target, parentFrame);
+  composed.position.forEach((v, i) => close(v, follow.position[i], 1e-9));
+  composed.orientation.forEach((v, i) => close(v, follow.orientation[i], 1e-9));
+  // Enabling a single constant channel at capture time also matches the followed pose (no jump).
+  target.constant_channels = { px: true, py: false, pz: false, rx: false, ry: false, rz: false };
+  const single = core.ikComputedTargetPoseWorld(goal, target, parentFrame);
+  single.position.forEach((v, i) => close(v, follow.position[i], 1e-9));
+  single.orientation.forEach((v, i) => close(v, follow.orientation[i], 1e-9));
+  // With an identity source_offset capture is the goal Group's local pose in its parent frame.
+  const local = core.ikConstantPoseFromGoal(parentFrame, goal, { position: [0, 0, 0], orientation: [0, 0, 0, 1] });
+  const asConstant = core.ikComputedTargetPoseWorld(goal, {
+    id: "goal_target",
+    constant_channels: { px: true, py: true, pz: true, rx: true, ry: true, rz: true },
+    constant_pose: local,
+  }, parentFrame);
+  asConstant.position.forEach((v, i) => close(v, goal.position[i], 1e-9));
+  asConstant.orientation.forEach((v, i) => close(v, goal.orientation[i], 1e-9));
+});
+test('computed target pose applies plain BONE source_offset without parent-frame constants', () => {
+  const goal = { position: [1, 2, 3], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 2 };
+  const target = {
+    id: "goal_target",
+    source_kind: "BONE",
+    mode: "POSE",
+    source_offset: { position: [16, 32, 0], orientation: core.quaternionFromDegrees([0, 0, 45]) },
+  };
+  const parentFrame = { position: [99, -8, 4], orientation: core.quaternionFromDegrees([0, 90, 0]), scale: 3 };
+  const pose = core.ikComputedTargetPoseWorld(goal, target, parentFrame);
+  // rotZ90([2,4,0]) = [-4,2,0] (scale 2); plus goal [1,2,3] = [-3,4,3]; orientation rotZ90*rotZ45 = rotZ135.
+  pose.position.forEach((v, i) => close(v, [-3, 4, 3][i], 1e-9));
+  const expected = core.quaternionFromDegrees([0, 0, 135]);
+  pose.orientation.forEach((v, i) => close(v, expected[i], 1e-9));
+  assert.equal(pose.scale, 2);
+  // Plain target equals explicit compose of goal * offset.
+  const offsetGoal = core.ikComputedTargetPoseWorld(goal, { id: "plain" }, parentFrame);
+  assert.deepEqual(offsetGoal.position, [1, 2, 3]);
+  assert.deepEqual(offsetGoal.orientation, goal.orientation);
+  assert.equal(offsetGoal.scale, 2);
+});
+test('computed target pose mixes per-axis constants in the goal parent frame', () => {
+  const goal = { position: [10, 20, 30], orientation: [0, 0, 0, 1], scale: 1 };
+  const parentFrame = { position: [2, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  const target = {
+    id: "goal_target",
+    source_offset: { position: [0, 0, 0], orientation: [0, 0, 0, 1] },
+    constant_channels: { px: true, py: false, pz: true, rx: false, ry: false, rz: false },
+    constant_pose: { position: [16, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 45]) },
+  };
+  // parentFrame * constant: rotZ90([1,0,0]) = [0,1,0]; + [2,0,0] = [2,1,0]; x/z fixed, y follows goal.
+  const mixed = core.ikComputedTargetPoseWorld(goal, target, parentFrame);
+  assert.deepEqual(mixed.position, [2, 20, 0]);
+  assert.deepEqual(mixed.orientation, [0, 0, 0, 1]);
+  target.constant_channels.rx = target.constant_channels.ry = target.constant_channels.rz = true;
+  const oriented = core.ikComputedTargetPoseWorld(goal, target, parentFrame);
+  assert.deepEqual(oriented.position, [2, 20, 0]);
+  const expected = core.quaternionFromDegrees([0, 0, 135]);
+  oriented.orientation.forEach((v, i) => close(v, expected[i], 1e-9));
+  // Source offset is rotated by the live goal and composed before constants.
+  const offsetGoal = { position: [0, 0, 0], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  target.source_offset = { position: [16, 0, 0], orientation: [0, 0, 0, 1] };
+  const viaOffset = core.ikComputedTargetPoseWorld(offsetGoal, target, parentFrame);
+  // goal*offset moves x=0,y=1,z=0; constants override x=2,z=0, keep y=1.
+  assert.deepEqual(viaOffset.position, [2, 1, 0]);
+  viaOffset.orientation.forEach((v, i) => close(v, expected[i], 1e-9));
+  // And it agrees with the shared compose step used by the solver.
+  const manual = core.ikComposeTargetPose(core.ikComputedTargetPoseWorld(offsetGoal,
+    { id: "base", source_offset: target.source_offset }), target, parentFrame);
+  assert.deepEqual(manual.position, viaOffset.position);
+  manual.orientation.forEach((v, i) => close(v, viaOffset.orientation[i], 1e-9));
+  // When the goal moves/rotates, only the non-constant channels follow it.
+  const moved = { position: [50, 60, 70], orientation: core.quaternionFromDegrees([0, 0, 90]), scale: 1 };
+  target.source_offset = { position: [0, 0, 0], orientation: [0, 0, 0, 1] };
+  target.constant_channels = { px: false, py: true, pz: false, rx: false, ry: false, rz: false };
+  const partial = core.ikComputedTargetPoseWorld(moved, target, parentFrame);
+  assert.deepEqual(partial.position, [50, 1, 70]);
+  const movedQ = core.quaternionFromDegrees([0, 0, 90]);
+  partial.orientation.forEach((v, i) => close(v, movedQ[i], 1e-9));
+});
+test('constant_pose editable flags gate each position axis and the whole orientation unit', () => {
+  assert.deepEqual(core.ikConstantPoseEditable({ px: true, py: false, pz: true, rx: false, ry: false, rz: false }),
+    { position: [true, false, true], orientation: false });
+  assert.deepEqual(core.ikConstantPoseEditable({ px: false, py: true, pz: false, rx: true, ry: true, rz: true }),
+    { position: [false, true, false], orientation: true });
+  assert.deepEqual(core.ikConstantPoseEditable(undefined), { position: [false, false, false], orientation: false });
+  assert.deepEqual(core.ikConstantPoseEditable({ px: true, py: true, pz: true, rx: true, ry: true, rz: false }),
+    { position: [true, true, true], orientation: false });
+});
+test('constant channels pin px/pz and orientation while py follows the goal in a solve', () => {
+  const { runtime, target } = single(), angle = .4;
+  target.mask = mask(["px", "py", "pz", "rx", "ry", "rz"]);
+  target.constant_channels = { px: true, py: false, pz: true, rx: true, ry: true, rz: true };
+  target.constant_pose = {
+    position: [Math.cos(angle) * 16, 0, 0],
+    orientation: core.quaternionFromDegrees([0, 0, angle * 180 / Math.PI]),
+  };
+  const goal = { position: [100, Math.sin(angle), 5], orientation: core.quaternionFromDegrees([0, 0, 90]) };
+  const composed = core.ikComposeTargetPose(goal, target);
+  composed.position.forEach((v, i) => close(v, [Math.cos(angle), Math.sin(angle), 0][i], 1e-12));
+  const result = runtime.solve(composed, target);
+  assert.equal(result.status, "SATISFIED");
+  assert.ok(Math.abs(result.angles[0] - angle) < 1e-4);
+  assert.ok(result.positionResidual < 1e-4);
+  assert.ok(result.orientationResidual < 1e-3);
+});

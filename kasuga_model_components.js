@@ -507,6 +507,88 @@
     const yaw = Math.abs(m13) < 0.9999999 ? Math.atan2(2 * (z * w - x * y), 1 - 2 * (y * y + z * z)) : 0;
     return [roll, pitch, yaw].map(v => v * 180 / Math.PI);
   }
+  // Pose composition in block units (position in blocks, unit orientation, optional uniform scale).
+  function ikPoseMultiply(a, b) {
+    const q = ikQuatMultiply(a.orientation, b.orientation, [0, 0, 0, 1]),
+      n = Math.hypot(...q),
+      p = ikQuatRotate(a.orientation, mul(b.position, a.scale ?? 1), [0, 0, 0]);
+    return { position: add(a.position, p), orientation: q.map(v => v / n),
+      ...(a.scale === undefined ? {} : { scale: a.scale }) };
+  }
+  // Preview target pose: BONE goal pose (already source_offset-adjusted) overlaid with the
+  // selected constant channels. Plain targets return the input object unchanged.
+  // constant_pose lives in the goal Group's parent frame (goalParentFrameWorld).
+  function ikComposeTargetPose(goal, target, goalParentFrameWorld = identityPose()) {
+    const channels = target?.constant_channels;
+    if (!channels || !IK_MASK.some(k => channels[k] === true)) return goal;
+    const constant = target.constant_pose;
+    if (!constant) throw Error(`ik.asset.targets.${target.id ?? "?"}.constant_pose: required with active constant_channels`);
+    const fixed = ikPoseMultiply(goalParentFrameWorld, {
+      position: mul(constant.position, 1 / IK_PIXELS_PER_BLOCK),
+      orientation: constant.orientation.slice(),
+    });
+    return { ...goal,
+      position: goal.position.map((v, i) => channels[IK_MASK[i]] ? fixed.position[i] : v),
+      orientation: channels.rx ? fixed.orientation.slice() : goal.orientation.slice() };
+  }
+  // Solver/marker shared target pose (block units): goal world pose composed with source_offset,
+  // then overlaid with active constant channels in the goal Group's parent frame.
+  function ikComputedTargetPoseWorld(goalWorldPose, target, goalParentFrameWorld = identityPose()) {
+    const offset = target?.source_offset ?? identityPose();
+    const goal = ikPoseMultiply(goalWorldPose, {
+      position: mul(offset.position, 1 / IK_PIXELS_PER_BLOCK),
+      orientation: offset.orientation.slice(),
+    });
+    return ikComposeTargetPose(goal, target, goalParentFrameWorld);
+  }
+  // Per-axis editing flags for constant_pose: a position axis is editable only when its
+  // constant channel is on, and rotation only when the whole-unit orientation channel is on.
+  function ikConstantPoseEditable(channels) {
+    const on = (key) => channels?.[key] === true;
+    return {
+      position: [on("px"), on("py"), on("pz")],
+      orientation: on("rx") && on("ry") && on("rz"),
+    };
+  }
+  // Authoring capture: inverse(goalParentFrameWorld) * (goalWorldPose * sourceOffset), stored
+  // as position px and local quaternion in the goal Group's parent frame. With an identity
+  // source_offset this equals the goal Group's own local transform relative to its parent.
+  function ikConstantPoseFromGoal(goalParentFrameWorld, goalWorldPose, sourceOffset = identityPose()) {
+    const targetWorld = ikPoseMultiply(goalWorldPose, {
+      position: mul(sourceOffset.position, 1 / IK_PIXELS_PER_BLOCK),
+      orientation: sourceOffset.orientation.slice(),
+    });
+    const invParent = ikQuatInverse(goalParentFrameWorld.orientation, [0, 0, 0, 1]),
+      local = ikQuatRotate(invParent, sub(targetWorld.position, goalParentFrameWorld.position), [0, 0, 0])
+        .map(v => v / (goalParentFrameWorld.scale ?? 1) * IK_PIXELS_PER_BLOCK),
+      q = ikQuatMultiply(invParent, targetWorld.orientation, [0, 0, 0, 1]),
+      n = Math.hypot(...q);
+    return { position: local, orientation: q.map(v => v / n) };
+  }
+  // Panel toggle: rotation is whole-unit (rx/ry/rz together); off-all removes both fields.
+  function ikSetTargetConstantChannel(target, channel, on, capture) {
+    if (!IK_MASK.includes(channel)) throw Error(`ik.asset.targets.${target?.id ?? "?"}.constant_channels: unknown channel ${channel}`);
+    if (typeof on !== "boolean") throw Error(`ik.asset.targets.${target?.id ?? "?"}.constant_channels.${channel}: boolean required`);
+    const next = Object.fromEntries(IK_MASK.map(key => [key, !!target.constant_channels?.[key]]));
+    if (channel === "rx" || channel === "ry" || channel === "rz") next.rx = next.ry = next.rz = on;
+    else next[channel] = on;
+    const active = IK_MASK.some(key => next[key]);
+    if (!active) {
+      delete target.constant_channels;
+      delete target.constant_pose;
+      return target;
+    }
+    let pose = target.constant_pose;
+    if (!pose) {
+      if (typeof capture !== "function")
+        throw Error(`ik.asset.targets.${target?.id ?? "?"}.constant_pose: required with active constant_channels`);
+      pose = capture();
+      if (!pose) throw Error(`ik.asset.targets.${target?.id ?? "?"}.constant_pose: capture returned no pose`);
+    }
+    target.constant_channels = next;
+    target.constant_pose = pose;
+    return target;
+  }
   function collectIkChain(bones, baseId, tipId, path = "ik.chain") {
     const byId = new Map(bones.map(b => [b.id, b])), tip = byId.get(tipId);
     if (!tip) throw Error(`${path}.effector_role: missing UUID ${tipId}`);
@@ -1161,7 +1243,7 @@
             ...(context.baseBound ? {} : missing(context.baseRole)) },
           { id: "add_hinge", name: "添加 HINGE（链尾）", icon: "add_link", description: IK_HINGE_ADD, ...full },
           { id: "add_target", name: "添加目标", icon: "flag",
-            description: "新建独立空 Group 目标并把这条链的 target_id 指向它；原目标保留为未挂接目标" },
+            description: "新建空 Group 目标并把这条链的 target_id 指向它；原目标保留为未挂接目标" },
           "_",
           { id: "delete", name: "删除链", icon: "delete" },
         ];
@@ -1210,7 +1292,7 @@
       { id: "chain", name: "添加 IK 链", icon: "link",
         description: "选择 base、tip 与目标，创建一条 HINGE 链" },
       { id: "target", name: "添加 IK 目标", icon: "flag",
-        description: "新建独立空 Group 目标，不挂到任何链上；之后在目标行右键把它设为某条链的目标",
+        description: "新建空 Group 目标，不挂到任何链上；之后在目标行右键把它设为某条链的目标",
         ...(context.chainId ? {} : { disabled: true, reason: "先添加一条 IK 链" }) },
       { id: "hinge", name: "添加 HINGE", icon: "add_link",
         description: IK_HINGE_ADD, ...full },
@@ -1300,15 +1382,28 @@
     const targets = new Map(), driven = new Set(), chainIds = new Set();
     for (const t of a.targets) {
       const path = `${p}.targets.${t?.id || "?"}`;
-      objectFields(t, ["id", "mode", "source_kind", "source_role", "source_offset", "mask", "weights"], path);
+      objectFields(t, ["id", "mode", "source_kind", "source_role", "source_offset", "constant_channels", "constant_pose", "mask", "weights"], path);
       identifier(t.id, `${path}.id`);
       if (targets.has(t.id)) throw Error(`${path}.id: duplicate target`);
       targets.set(t.id, t);
+      if (t.constant_channels !== undefined && (t.source_kind !== "BONE" || t.mode !== "POSE"))
+        throw Error(`${path}.constant_channels: only BONE targets in POSE mode (not LEGACY_DIRECTION) support constant channels`);
       if (t.mode !== "POSE" || t.source_kind !== "BONE") throw Error(`${path}: only POSE / BONE supported`);
-      const goal = roleBone(t.source_role, `${path}.source_role`);
-      if (goal.parent != null) throw Error(`${path}.source_role: goal must be an independent root Group`);
-      if (bones.some(b => b.parent === goal.id)) throw Error(`${path}.source_role: goal Group must be empty`);
+      roleBone(t.source_role, `${path}.source_role`);
       validatePose(t.source_offset, `${path}.source_offset`);
+      if (t.constant_channels !== undefined) {
+        objectFields(t.constant_channels, IK_MASK, `${path}.constant_channels`);
+        for (const key of IK_MASK)
+          if (typeof t.constant_channels[key] !== "boolean") throw Error(`${path}.constant_channels.${key}: boolean required`);
+        if (!(t.constant_channels.rx === t.constant_channels.ry && t.constant_channels.ry === t.constant_channels.rz))
+          throw Error(`${path}.constant_channels: rotation channels rx/ry/rz must be equal`);
+      }
+      const constantActive = t.constant_channels !== undefined && IK_MASK.some(key => t.constant_channels[key]);
+      if (constantActive) {
+        if (t.constant_pose === undefined) throw Error(`${path}.constant_pose: required with active constant_channels`);
+        validatePose(t.constant_pose, `${path}.constant_pose`);
+      } else if (t.constant_pose !== undefined)
+        throw Error(`${path}.constant_pose: forbidden without active constant_channels`);
       objectFields(t.mask, IK_MASK, `${path}.mask`);
       for (const key of IK_MASK) if (typeof t.mask[key] !== "boolean") throw Error(`${path}.mask.${key}: boolean required`);
       if (!IK_MASK.some(key => t.mask[key])) throw Error(`${path}.mask: at least one channel required`);
@@ -1422,8 +1517,6 @@
         }
       }
       if (!targets.has(c.target_id)) throw Error(`${path}.target_id: missing target ${c.target_id}`);
-      const goalRole = targets.get(c.target_id).source_role;
-      if (c.links.some(l => l.role === goalRole) || c.effector_role === goalRole) throw Error(`${path}.target_id: goal cannot belong to driven chain`);
       validatePose(c.effector_offset, `${path}.effector_offset`);
       const s = c.solver, sp = `${path}.solver`;
       objectFields(s, Object.keys(IK_SOLVER), sp);
@@ -1442,10 +1535,54 @@
       s.variable_scales.forEach((v, i) => finite(v, `${sp}.variable_scales[${i}]`, Number.MIN_VALUE, 1e30));
       if (!["current", "bind", "previous"].includes(s.seed_strategy)) throw Error(`${sp}.seed_strategy: current / bind / previous required`);
     }
-    // The game side only requires that every chain target exists, so targets and
-    // roles may stay unreferenced: an unattached goal is authored, not an error.
-    for (const t of a.targets)
-      if (driven.has(t.source_role)) throw Error(`${p}.targets.${t.id}.source_role: goal belongs to a driven chain`);
+    // A target dependency edge X -> Y means X's source bone lies in Y's driven
+    // subtree (Y's driven bone itself or any descendant Group). Unreferenced
+    // targets produce no edges: an unattached goal is authored, not an error.
+    const chainOrder = a.chains.map(c => c.id);
+    const chainDriven = new Map(a.chains.map(c => [c.id, new Set(
+      c.links
+        .filter(joint => ikRotationDofCount(joint) + ikTranslationDofCount(joint) > 0)
+        .map(joint => roleBone(joint.role, `${p}.chains.${c.id}.links.${joint.role}.role`).id)
+    )]));
+    const parentOf = new Map(bones.map(b => [b.id, b.parent ?? null]));
+    const dependencies = new Map(chainOrder.map(id => [id, new Set()]));
+    for (const chain of a.chains) {
+      const target = targets.get(chain.target_id);
+      if (target.source_kind !== "BONE") continue;
+      const source = roleBone(target.source_role, `${p}.targets.${target.id}.source_role`);
+      const ancestors = new Set();
+      for (let id = source.id; id != null && !ancestors.has(id); id = parentOf.get(id)) ancestors.add(id);
+      for (const other of a.chains) {
+        for (const drivenId of chainDriven.get(other.id))
+          if (ancestors.has(drivenId)) { dependencies.get(chain.id).add(other.id); break; }
+      }
+    }
+    const state = new Map(), stack = [];
+    let cycle = null;
+    const visit = (id) => {
+      state.set(id, 1); stack.push(id);
+      for (const next of chainOrder) if (dependencies.get(id).has(next)) {
+        const seen = state.get(next) ?? 0;
+        if (seen === 1) { cycle = [...stack.slice(stack.indexOf(next)), next]; return true; }
+        if (seen === 0 && visit(next)) return true;
+      }
+      stack.pop(); state.set(id, 2); return false;
+    };
+    for (const id of chainOrder) if (!(state.get(id) ?? 0) && visit(id)) break;
+    if (cycle)
+      throw Error(`ik.asset.chains.${cycle[0]}.target_id: chain dependency cycle ${cycle.join(" -> ")}`);
+    const position = new Map(chainOrder.map((id, index) => [id, index]));
+    for (const chain of a.chains)
+      for (const dep of chainOrder)
+        if (dependencies.get(chain.id).has(dep) && position.get(dep) > position.get(chain.id))
+          throw Error(`ik.asset.chains.${chain.id}.target_id: chain ${chain.id} depends on ${dep}; chain ${dep} must be declared before chain ${chain.id} (asset.chains order is topological)`);
+    // Empty Group check runs after dependency validation so a driven target
+    // subtree still reports its cycle/order violation.
+    for (const t of a.targets) {
+      const goal = roleBone(t.source_role, `${p}.targets.${t.id}.source_role`);
+      if (bones.some(b => b.parent === goal.id))
+        throw Error(`${p}.targets.${t.id}.source_role: goal Group must be empty`);
+    }
     return ik;
   }
   function ikBonesFromGroups(groups) {
@@ -1995,6 +2132,8 @@
     ikGizmoWorldPerPixel, ikGizmoWorldLength, ikRotationGizmoSpecs, ikTranslationGizmoSpecs,
     ikTranslationGizmoSegments,
     quaternionFromDegrees, degreesFromQuaternion, readExtension,
+    ikComposeTargetPose, ikComputedTargetPoseWorld, ikConstantPoseEditable,
+    ikConstantPoseFromGoal, ikSetTargetConstantChannel,
     IK_PIXELS_PER_BLOCK, projectHingeAngle, hingeLocalRotation, extractHingeAngle, createDlsRuntime,
     projectSphericalAngles, sphericalLocalRotation, extractSphericalAngles,
   };
@@ -2011,10 +2150,10 @@
   const locatorList = () => Locator.all;
   const sourceGroup = (node) =>
     node?.parent instanceof Group ? node.parent : null;
-  const boneOptions = (allowNone = false) =>
+  const boneOptions = (allowNone = false, accept = () => true) =>
     Object.fromEntries([
       ...(allowNone ? [["", "无"]] : []),
-      ...groupList().map((g) => [g.uuid, g.name]),
+      ...groupList().filter(accept).map((g) => [g.uuid, g.name]),
     ]);
   function capture(includeIk = true) {
     if (includeIk && Project.lattice_ik_hydration_error) throw Error(Project.lattice_ik_hydration_error);
@@ -2383,7 +2522,7 @@
         id: { label: "链 id", type: "text", value: uniqueIkName("arm", new Set(existing?.asset.chains.map(c => c.id))) },
         base: { label: "第一个关节 Group（base）", type: "select", options: boneOptions(), value: groupList()[0]?.uuid },
         tip: { label: "独立末端 Group（tip，最后一节的子组）", type: "select", options: boneOptions(), value: selected?.uuid },
-        goal: { label: "独立空目标 Group（留空创建）", type: "select", options: boneOptions(true), value: "" },
+        goal: { label: "任意层级空目标 Group（留空创建）", type: "select", options: boneOptions(true, (g) => !g.children?.length), value: "" },
       },
       onConfirm: guarded(values => {
         if (Project !== project) throw Error("项目已切换，请重新打开创建窗口");
@@ -2393,7 +2532,7 @@
         identifier(values.id, "ik.asset.chains.id");
         let goal = groupList().find(g => g.uuid === values.goal);
         if (values.goal && !goal) throw Error("ik.target.source_role: missing goal UUID");
-        if (goal && (goal.parent instanceof Group || goal.children.length)) throw Error("ik.target.source_role: 目标必须是独立空 Group");
+        if (goal && goal.children?.length) throw Error("ik.target.source_role: 目标必须是空 Group");
         const tip = groupList().find(g => g.uuid === values.tip);
         const participating = [...links.map(b => groupList().find(g => g.uuid === b.id)), tip];
         if (goal && participating.includes(goal)) throw Error("ik.target.source_role: 目标不能是链内骨骼");
@@ -2476,6 +2615,27 @@
       after() {},
       cancel() {},
     };
+    const disabledAxes = [0, 1, 2].map((i) => !!options.disabledAxes?.[i]);
+    const markDisabled = (slider, axis) => {
+      const disabled = disabledAxes[axis],
+        node = slider.node;
+      slider.disabled = disabled;
+      if (!node) return;
+      const className = "kasuga-ik-coordinate-disabled";
+      if (node.classList) node.classList[disabled ? "add" : "remove"](className);
+      else if (typeof node.className === "string") {
+        const names = new Set(node.className.split(/\s+/).filter(Boolean));
+        if (disabled) names.add(className);
+        else names.delete(className);
+        node.className = [...names].join(" ");
+      }
+      if (disabled) node.setAttribute?.("aria-disabled", "true");
+      else node.removeAttribute?.("aria-disabled");
+      if (node.dataset) node.dataset.disabled = disabled ? "true" : "false";
+      node.querySelectorAll?.("input").forEach?.((input) => {
+        input.disabled = disabled;
+      });
+    };
     const sliders = ["x", "y", "z"].map(
       (color, axis) =>
         new NumSlider(id + "_" + color, {
@@ -2486,6 +2646,7 @@
             (options.step || 1) *
             (event?.shiftKey ? 0.25 : event?.ctrlOrCmd ? 0.1 : 1),
           change: (modify) => {
+            if (disabledAxes[axis]) return;
             const values = get().slice();
             values[axis] = modify(values[axis]);
             change(values);
@@ -2495,8 +2656,9 @@
           onAfter: () => transaction.after(),
         }),
     );
-    sliders.forEach((slider) => {
+    sliders.forEach((slider, axis) => {
       slider.slider_vector = sliders;
+      markDisabled(slider, axis);
       const inner = slider.node.querySelector(".nslide"),
         lock = inner.requestPointerLock?.bind(inner);
       if (lock)
@@ -2535,6 +2697,10 @@
       sliders,
       update() {
         sliders.forEach((slider) => slider.update());
+      },
+      setDisabledAxes(next) {
+        for (let axis = 0; axis < 3; axis++) disabledAxes[axis] = !!next?.[axis];
+        sliders.forEach((slider, axis) => markDisabled(slider, axis));
       },
       dispose() {
         if (disposed) return;
@@ -2601,8 +2767,15 @@
       step: Number,
       transaction: Object,
       panel: Object,
+      disabledAxes: Array,
     },
     watch: {
+      disabledAxes: {
+        deep: true,
+        handler(next) {
+          this.coordinateResource?.setDisabledAxes(next);
+        },
+      },
       value: {
         deep: true,
         handler(next) {
@@ -2613,9 +2786,11 @@
       },
     },
     render(h) {
+      const disabled = this.disabledAxes || [false, false, false];
       return h("div", {
         attrs: {
           "data-coordinate-label": this.label,
+          "data-disabled-axes": disabled.map((off, i) => off ? "xyz"[i] : "").join(""),
           ...(this.title ? { title: this.title } : {}),
         },
       });
@@ -2630,11 +2805,12 @@
           this.coordinateValues = value;
           this.$emit("input", value);
         },
-        { step: this.step, transaction: this.transaction, panel: this.panel },
+        { step: this.step, transaction: this.transaction, panel: this.panel, disabledAxes: this.disabledAxes },
       );
     },
     updated() {
       this.coordinateValues = this.value.slice();
+      this.coordinateResource?.setDisabledAxes(this.disabledAxes);
       this.coordinateResource?.update();
     },
     beforeDestroy() {
@@ -2647,8 +2823,9 @@
   let libIkSelectionSync = null;
   // Reentrancy guard: tree click -> native outliner select must not feed back into tree sync.
   let ikSelectionSyncing = false;
-  let ikArrowOverlay = null;
+  let ikArrowOverlay = null, ikTargetMarkersSuppressed = false;
   const ikArrowObjects = new Map(), IK_ARROW_COLOR = 0xff8c00, IK_AXIS_COLOR = 0x00bcd4, IK_ARROW_LENGTH = 16;
+  const IK_TARGET_MARKER_COLOR = 0xffa500, IK_TARGET_MARKER_PIXELS = 6, IK_TARGET_MARKER_FALLBACK_RADIUS = 2;
   const ikGizmoScratch = {};
   // One native toolbar per plugin instance: a new Action or Toolbar on every panel
   // render would grow BarItems and Toolbars across plugin reloads.
@@ -2828,6 +3005,69 @@
     }
     return joints;
   }
+  // Live world pose in solver units (block units for position; model pixel scale kept).
+  function ikLiveWorldPose(obj) {
+    if (!obj?.getWorldPosition || !obj?.getWorldQuaternion) return null;
+    obj.updateMatrixWorld?.(true);
+    const p = obj.getWorldPosition(new THREE.Vector3()),
+      q = obj.getWorldQuaternion(new THREE.Quaternion()),
+      scale = obj.getWorldScale?.(new THREE.Vector3()).x ?? 1;
+    if (![p.x, p.y, p.z, q.x, q.y, q.z, q.w].every(Number.isFinite)) return null;
+    return {
+      position: [p.x / IK_PIXELS_PER_BLOCK, p.y / IK_PIXELS_PER_BLOCK, p.z / IK_PIXELS_PER_BLOCK],
+      orientation: [q.x, q.y, q.z, q.w],
+      scale: Number.isFinite(scale) && scale > 0 ? scale : 1,
+    };
+  }
+  function ikSelectedGoalTargets(currentState) {
+    if (!Project || configMode !== "ik" || ikTargetMarkersSuppressed || typeof THREE === "undefined") return [];
+    const sync = libIkSelectionSync;
+    const ik = sync && sync.project === Project && sync.draft ? sync.draft : Project.lattice_metadata?.ik;
+    if (!ik?.asset || !ik.role_bindings) return [];
+    const selectedNode = currentState?.selectedNode ?? sync?.state?.selectedNode ?? ikTreeState.get(Project)?.selectedNode;
+    const selectedIds = new Set();
+    const selectedGroups = new Set();
+    const addGroup = (node) => {
+      for (let current = node, depth = 0; current && depth < 64; depth++) {
+        if (typeof Group !== "undefined" && current instanceof Group) {
+          if (current.uuid) selectedGroups.add(current.uuid);
+          return;
+        }
+        current = current.parent && current.parent !== "root" ? current.parent : null;
+      }
+    };
+    if (typeof Group !== "undefined") {
+      for (const group of Group.multi_selected || []) addGroup(group);
+      if (Array.isArray(Group.first_selected))
+        for (const group of Group.first_selected) addGroup(group);
+      else if (Group.first_selected) addGroup(Group.first_selected);
+    }
+    if (typeof Outliner !== "undefined" && Array.isArray(Outliner.selected))
+      for (const node of Outliner.selected) addGroup(node);
+    const nativeSelectionActive = selectedGroups.size > 0;
+    for (const target of ik.asset.targets || []) {
+      const bound = ik.role_bindings[target.source_role];
+      if (bound && selectedGroups.has(bound)) selectedIds.add(target.id);
+    }
+    if (selectedNode) {
+      const linkedChain = (ik.asset.chains || []).find((chain) => selectedNode === chain.id + ":target");
+      const directTargets = [];
+      if (linkedChain) {
+        const target = (ik.asset.targets || []).find((t) => t.id === linkedChain.target_id);
+        if (target) directTargets.push(target);
+      }
+      if (selectedNode.startsWith("orphan:")) {
+        const target = (ik.asset.targets || []).find((t) => t.id === selectedNode.slice("orphan:".length));
+        if (target) directTargets.push(target);
+      }
+      for (const target of directTargets) {
+        const bound = ik.role_bindings[target.source_role];
+        if (!nativeSelectionActive || (bound && selectedGroups.has(bound))) selectedIds.add(target.id);
+      }
+    }
+    return (ik.asset.targets || []).filter((target) => selectedIds.has(target.id))
+      .map((target) => ({ target, ik }));
+  }
   function ikPrepareGizmoObject(object, name) {
     object.name = name;
     object.no_export = true;
@@ -2892,8 +3132,8 @@
       clearIkArrows();
       return;
     }
-    const joints = ikSelectedGizmoJoints();
-    if (!joints.length) {
+    const joints = ikSelectedGizmoJoints(), goals = ikSelectedGoalTargets();
+    if (!joints.length && !goals.length) {
       clearIkArrows();
       return;
     }
@@ -3008,6 +3248,43 @@
           point.position.copy(origin).addScaledVector(axis, end ? spec.max : spec.min);
           point.scale.setScalar(endpointRadius);
         }
+      }
+    }
+    for (const { target, ik } of goals) {
+      try {
+        const goalUuid = ik.role_bindings[target.source_role],
+          goal = groupList().find((group) => group.uuid === goalUuid);
+        if (!goal?.mesh) continue;
+        const goalPose = ikLiveWorldPose(goal.mesh);
+        if (!goalPose) continue;
+        const goalParentFrame = goal.mesh.parent ?? Project.model_3d;
+        let goalParentFrameWorld = identityPose();
+        if (goalParentFrame) {
+          goalParentFrameWorld = ikLiveWorldPose(goalParentFrame);
+          if (!goalParentFrameWorld) continue;
+        } else if (target.constant_channels && IK_MASK.some((key) => target.constant_channels[key])) continue;
+        const composed = ikComputedTargetPoseWorld(goalPose, target, goalParentFrameWorld);
+        const position = new THREE.Vector3(
+          composed.position[0] * IK_PIXELS_PER_BLOCK,
+          composed.position[1] * IK_PIXELS_PER_BLOCK,
+          composed.position[2] * IK_PIXELS_PER_BLOCK,
+        );
+        if (![position.x, position.y, position.z].every(Number.isFinite)) continue;
+        const marker = ensure(`ik-target:${target.id}`, "target-marker", "target-marker", () => {
+          const material = new THREE.MeshBasicMaterial({
+            color: IK_TARGET_MARKER_COLOR, transparent: true, opacity: 0.5, depthWrite: false,
+          });
+          return ikPrepareGizmoObject(new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), material),
+            "Lattice IK target marker: " + target.id);
+        });
+        const distanceToMarker = cameraPosition ? cameraPosition.distanceTo(position) : 0,
+          worldPerPixel = cameraInfo ? ikGizmoWorldPerPixel(cameraInfo, distanceToMarker, viewportHeight) : 0,
+          radius = worldPerPixel > 0 ? worldPerPixel * IK_TARGET_MARKER_PIXELS
+            : (cameraInfo ? 1e-4 : IK_TARGET_MARKER_FALLBACK_RADIUS);
+        marker.position.copy(position);
+        marker.scale.setScalar(radius);
+      } catch (_) {
+        // Markers are a live aid; missing or unreadable scene transforms never break the UI loop.
       }
     }
     for (const [key, entry] of [...ikArrowObjects]) {
@@ -3216,6 +3493,8 @@
         changed(fn) {
           fn();
           this.revision++;
+          ikTargetMarkersSuppressed = false;
+          updateIkArrows();
           if (preview?.project === project && preview.libIk && draft) {
             clearTimeout(liveTimer);
             liveTimer = setTimeout(() => {
@@ -3516,18 +3795,36 @@
             typeof value === "boolean" ? [input, labelNode] : [labelNode, input],
           );
         };
-        const vectorField = (label, values, fn, step = 1, title) => h(CoordinateToolbarComponent, {
-          props: {label, value: values, step, title, transaction: coordinateEdit, panel: configPanel},
+        const vectorField = (label, values, fn, step = 1, title, disabledAxes) => h(CoordinateToolbarComponent, {
+          props: {label, value: values, step, title, transaction: coordinateEdit, panel: configPanel, disabledAxes},
           on: {input: change(fn)},
         });
-        const rotationField = (label, q, fn, title) =>
+        const rotationField = (label, q, fn, title, disabledAxes) =>
           vectorField(
             label,
             degreesFromQuaternion(q),
             (degrees) => fn(quaternionFromDegrees(degrees)),
             1,
             title,
+            disabledAxes,
           );
+        // Checkbox whose mutation runs through act() so capture failures surface as status.
+        const actionField = (label, value, fn, title, ariaLabel = label) => {
+          const id = "kasuga-ik-field-" + ++ikInputSerial;
+          const labelNode = h("label", {
+            class: "kasuga-label",
+            attrs: { for: id, ...(title ? { title } : {}) },
+          }, label);
+          const input = h("input", {
+            attrs: { id, name: id, type: "checkbox", "aria-label": ariaLabel },
+            domProps: { checked: !!value },
+            on: {
+              input: (event) =>
+                this.act(() => this.changed(() => fn(!!(event || { target: input }).target.checked))),
+            },
+          });
+          return h("div", { class: "kasuga-field" }, [input, labelNode]);
+        };
         const treeNode = (key, label, symbol, children, set) => ({
           uuid: "kasuga-ik-" + key,
           name: label,
@@ -3623,9 +3920,39 @@
             h("fieldset", [h("legend", label), ...roleFields(role), ...fields]),
           ]);
         const targetRow = (key, t) => {
+          // Capture the goal's current pose plus source_offset in the goal Group's parent frame.
+          // The scene mesh owns the live world transform, including nested parent groups.
+          const captureConstantPose = () => {
+            const goalUuid = draft.role_bindings?.[t.source_role],
+              goal = groupList().find((g) => g.uuid === goalUuid);
+            if (!goal) throw Error(`ik.asset.targets.${t.id}.constant_pose: goal Group 未绑定，无法取常量姿态`);
+            if (typeof THREE === "undefined" || !goal.mesh)
+              throw Error(`ik.asset.targets.${t.id}.constant_pose: 无法读取场景变换`);
+            const parentFrame = goal.mesh.parent ?? Project.model_3d;
+            if (!parentFrame?.getWorldPosition || !parentFrame?.getWorldQuaternion)
+              throw Error(`ik.asset.targets.${t.id}.constant_pose: 无法读取 goal Group 父级坐标帧`);
+            const scenePose = (obj) => {
+              obj.updateMatrixWorld?.(true);
+              return {
+                position: obj.getWorldPosition(new THREE.Vector3()).multiplyScalar(1 / IK_PIXELS_PER_BLOCK).toArray(),
+                orientation: obj.getWorldQuaternion(new THREE.Quaternion()).toArray(),
+                scale: obj.getWorldScale ? obj.getWorldScale(new THREE.Vector3()).x : 1,
+              };
+            };
+            return ikConstantPoseFromGoal(scenePose(parentFrame), scenePose(goal.mesh), t.source_offset);
+          };
+          const constantActive = !!t.constant_channels && IK_MASK.some((k) => t.constant_channels[k]);
+          const toggleConstant = (channel) => (value) => {
+            ikSetTargetConstantChannel(t, channel, value, captureConstantPose);
+          };
+          const constantChannels = IK_MASK.filter((k) => t.constant_channels?.[k]);
+          const constantEditable = ikConstantPoseEditable(t.constant_channels);
+          const positionDisabled = constantEditable.position.map((enabled) => !enabled);
+          const orientationDisabled = [0, 1, 2].map(() => !constantEditable.orientation);
           const target = roleBranch(
             key,
-            "目标 " + t.id + " · " + IK_MASK.filter((k) => t.mask[k]).join(" / "),
+            "目标 " + t.id + " · " + IK_MASK.filter((k) => t.mask[k]).join(" / ") +
+              (constantChannels.length ? " · 常量 " + constantChannels.join("/") : ""),
             t.source_role,
             "flag",
             [
@@ -3635,10 +3962,12 @@
                 });
                 t.id = value;
               }),
-              ...IK_MASK.map((k) =>
-                field("mask." + k, t.mask[k], (value) => {
-                  t.mask[k] = value;
-                }),
+              ...[IK_MASK.slice(0, 3), IK_MASK.slice(3)].map((keys) =>
+                h("div", { class: "kasuga-row kasuga-mask-toggles" }, keys.map((k) =>
+                  field("mask." + k, t.mask[k], (value) => {
+                    t.mask[k] = value;
+                  }),
+                )),
               ),
               field("position weight", t.weights.position, (value) => {
                 t.weights.position = value;
@@ -3663,6 +3992,44 @@
                 },
                 "°（XYZ）",
               ),
+              h("div", { class: "kasuga-row kasuga-constant-toggles" }, [
+                actionField("X 读常量", t.constant_channels?.px, toggleConstant("px"),
+                  "开启后 X 使用 constant_pose，不再跟随目标 Group。", "X 轴读常量"),
+                actionField("Y 读常量", t.constant_channels?.py, toggleConstant("py"),
+                  "开启后 Y 使用 constant_pose，不再跟随目标 Group。", "Y 轴读常量"),
+                actionField("Z 读常量", t.constant_channels?.pz, toggleConstant("pz"),
+                  "开启后 Z 使用 constant_pose，不再跟随目标 Group。", "Z 轴读常量"),
+                actionField("朝向读常量", t.constant_channels?.rx, toggleConstant("rx"),
+                  "整组旋转读常量：rx/ry/rz 一起切换，不能逐轴混合。", "朝向读常量"),
+              ]),
+              ...(constantActive ? [
+                vectorField(
+                  "constant_pose 位置",
+                  t.constant_pose.position,
+                  (value) => {
+                    t.constant_pose.position = value;
+                  },
+                  1,
+                  "px（16 px = 1 方块），与 goal Group 同一坐标系（goal Group 的父级坐标系）；仅已勾选的轴可编辑",
+                  positionDisabled,
+                ),
+                rotationField(
+                  "constant_pose 旋转",
+                  t.constant_pose.orientation,
+                  (value) => {
+                    t.constant_pose.orientation = value;
+                  },
+                  "°（XYZ）；朝向读常量开启时整组可编辑",
+                  orientationDisabled,
+                ),
+                buttonNode(
+                  "从目标当前姿态取常量",
+                  () => this.changed(() => {
+                    t.constant_pose = captureConstantPose();
+                  }),
+                  "ik-target-constant-recapture",
+                ),
+              ] : []),
             ],
           );
           const referencedBy = a.chains.find((chain) => chain.target_id === t.id)?.id;
@@ -4294,6 +4661,7 @@
     return row;
   }
   function refreshConfig(force = false) {
+    ikTargetMarkersSuppressed = false;
     if (!configPanel || !Project) { clearIkArrows(); return; }
     const bones = selectedBones(),
       key =
@@ -5114,6 +5482,11 @@
       #panel_kasuga_components {padding:8px;overflow:auto;min-width:230px}
       #panel_kasuga_components .kasuga-row {display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
       #panel_kasuga_components .kasuga-row input {width:29%;min-width:0;flex:1}
+      #panel_kasuga_components .kasuga-constant-toggles, #panel_kasuga_components .kasuga-mask-toggles {flex-wrap:nowrap;gap:4px;align-items:stretch}
+      #panel_kasuga_components .kasuga-constant-toggles .kasuga-field, #panel_kasuga_components .kasuga-mask-toggles .kasuga-field {flex:1 1 0;min-width:0;margin:0;padding:4px 3px;border:1px solid var(--color-border);border-radius:3px;display:flex;align-items:center;gap:3px;white-space:nowrap}
+      #panel_kasuga_components .kasuga-constant-toggles input, #panel_kasuga_components .kasuga-mask-toggles input {width:auto;flex:none;margin:0}
+      #panel_kasuga_components .kasuga-constant-toggles .kasuga-label, #panel_kasuga_components .kasuga-mask-toggles .kasuga-label {margin:0;font-size:11px;overflow:hidden;text-overflow:ellipsis}
+      #panel_kasuga_components .kasuga-ik-coordinate-disabled {opacity:.4;pointer-events:none}
       #panel_kasuga_components .kasuga-lib-ik-preview {display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:12px}
       #panel_kasuga_components .kasuga-lib-ik-preview label {margin:0;cursor:pointer}
       #panel_kasuga_components .kasuga-lib-ik-preview input {margin:0;flex:none}
@@ -5222,6 +5595,7 @@
     configDisposers.push(() => window.removeEventListener("blur", blur));
     listen(Blockbench, "update_selection", () => {
       if (!Project || drag) return;
+      ikTargetMarkersSuppressed = false;
       if (picking) {
         const candidate = selectedBones().find(
           (g) => !picking.bones.includes(g.uuid),
@@ -5565,6 +5939,7 @@
     if (!preview) return;
     const old = preview;
     preview = null;
+    ikTargetMarkersSuppressed = true;
     syncLibIkPreviewRow();
     old.restore();
     old.restoreHierarchy();
@@ -5583,6 +5958,7 @@
       stopPreview();
       return;
     }
+    ikTargetMarkersSuppressed = false;
     const data = validate(capture()),
       project = Project,
       groups = new Map(groupList().map((g) => [g.uuid, g]));
@@ -5814,10 +6190,10 @@
         // Keep single-axis zero-seed extraction unchanged; spherical seeds retain their Euler branch.
         const reference = effective.links.some(j => ikRotationDofCount(j) > 1) ? runtime.lastValid ?? undefined : undefined;
         const seeds = runtime.extractSeed(inputs, reference);
-        const goal = worldPose(goalObject), offsetQ = new THREE.Quaternion().fromArray(target.source_offset.orientation),
-          offsetP = new THREE.Vector3().fromArray(target.source_offset.position).multiplyScalar(goal.scale / IK_PIXELS_PER_BLOCK).applyQuaternion(new THREE.Quaternion().fromArray(goal.orientation));
-        goal.position = new THREE.Vector3().fromArray(goal.position).add(offsetP).toArray();
-        goal.orientation = new THREE.Quaternion().fromArray(goal.orientation).multiply(offsetQ).toArray();
+        const constantActive = !!target.constant_channels && IK_MASK.some(key => target.constant_channels[key]),
+          goalParentFrame = goalObject.parent ?? Project.model_3d,
+          goalParentFrameWorld = constantActive && goalParentFrame ? worldPose(goalParentFrame) : identityPose(),
+          goal = ikComputedTargetPoseWorld(worldPose(goalObject), target, goalParentFrameWorld);
         const geometryError = links.some(g => ![g.mesh.scale.x, g.mesh.scale.y, g.mesh.scale.z].every(v => Number.isFinite(v) && v > 0) ||
           Math.abs(g.mesh.scale.x - g.mesh.scale.y) > 1e-4 || Math.abs(g.mesh.scale.x - g.mesh.scale.z) > 1e-4)
           ? "IK local 必须使用有限正统一 scale" : "";
