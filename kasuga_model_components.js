@@ -3922,10 +3922,12 @@
                 });
                 t.id = value;
               }),
-              ...IK_MASK.map((k) =>
-                field("mask." + k, t.mask[k], (value) => {
-                  t.mask[k] = value;
-                }),
+              ...[IK_MASK.slice(0, 3), IK_MASK.slice(3)].map((keys) =>
+                h("div", { class: "kasuga-row kasuga-mask-toggles" }, keys.map((k) =>
+                  field("mask." + k, t.mask[k], (value) => {
+                    t.mask[k] = value;
+                  }),
+                )),
               ),
               field("position weight", t.weights.position, (value) => {
                 t.weights.position = value;
@@ -5440,10 +5442,10 @@
       #panel_kasuga_components {padding:8px;overflow:auto;min-width:230px}
       #panel_kasuga_components .kasuga-row {display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
       #panel_kasuga_components .kasuga-row input {width:29%;min-width:0;flex:1}
-      #panel_kasuga_components .kasuga-constant-toggles {flex-wrap:nowrap;gap:4px;align-items:stretch}
-      #panel_kasuga_components .kasuga-constant-toggles .kasuga-field {flex:1 1 0;min-width:0;margin:0;padding:4px 3px;border:1px solid var(--color-border);border-radius:3px;display:flex;align-items:center;gap:3px;white-space:nowrap}
-      #panel_kasuga_components .kasuga-constant-toggles input {width:auto;flex:none;margin:0}
-      #panel_kasuga_components .kasuga-constant-toggles .kasuga-label {margin:0;font-size:11px;overflow:hidden;text-overflow:ellipsis}
+      #panel_kasuga_components .kasuga-constant-toggles, #panel_kasuga_components .kasuga-mask-toggles {flex-wrap:nowrap;gap:4px;align-items:stretch}
+      #panel_kasuga_components .kasuga-constant-toggles .kasuga-field, #panel_kasuga_components .kasuga-mask-toggles .kasuga-field {flex:1 1 0;min-width:0;margin:0;padding:4px 3px;border:1px solid var(--color-border);border-radius:3px;display:flex;align-items:center;gap:3px;white-space:nowrap}
+      #panel_kasuga_components .kasuga-constant-toggles input, #panel_kasuga_components .kasuga-mask-toggles input {width:auto;flex:none;margin:0}
+      #panel_kasuga_components .kasuga-constant-toggles .kasuga-label, #panel_kasuga_components .kasuga-mask-toggles .kasuga-label {margin:0;font-size:11px;overflow:hidden;text-overflow:ellipsis}
       #panel_kasuga_components .kasuga-ik-coordinate-disabled {opacity:.4;pointer-events:none}
       #panel_kasuga_components .kasuga-lib-ik-preview {display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:12px}
       #panel_kasuga_components .kasuga-lib-ik-preview label {margin:0;cursor:pointer}

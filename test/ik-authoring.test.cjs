@@ -1497,6 +1497,33 @@ test("constant channel toggles render in one row and gate constant_pose axes and
   assert.equal(rotationRow.querySelectorAll(".kasuga-ik-coordinate-disabled").length, 3);
 });
 
+test("target mask checkboxes render as two rows of three and still write t.mask", () => {
+  const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
+  assert.equal(h.api.renderLibIk(root), true);
+  const targetSet = root.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 arm_goal"));
+  assert.ok(targetSet);
+  const rows = targetSet.querySelectorAll(".kasuga-mask-toggles");
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map(row => row.querySelectorAll("label").map(label => label.textContent)),
+    [["mask.px", "mask.py", "mask.pz"], ["mask.rx", "mask.ry", "mask.rz"]]);
+  for (const row of rows) {
+    assert.ok(row.className.includes("kasuga-row"));
+    assert.equal(row.querySelectorAll(".kasuga-field").length, 3);
+    assert.deepEqual(row.querySelectorAll("input").map(input => input.attributes.type),
+      ["checkbox", "checkbox", "checkbox"]);
+  }
+  const inputs = rows.flatMap(row => row.querySelectorAll("input"));
+  assert.equal(inputs.length, 6);
+  assert.ok(inputs.every(input => input.checked === true));
+  const ry = rows[1].querySelectorAll("label").find(n => n.textContent === "mask.ry")
+    .parentNode.querySelectorAll("input")[0];
+  ry.checked = false; ry.oninput();
+  root.querySelector("form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(h.errors, []);
+  const mask = copy(h.api.capture().ik).asset.targets[0].mask;
+  assert.deepEqual(mask, { px: true, py: true, pz: true, rx: true, ry: false, rz: true });
+});
+
 test("coordinate toolbar disabled axes ignore edits and follow setDisabledAxes", () => {
   const h = host(fixture().groups), parent = new Node("section");
   let values = [1, 2, 3];
